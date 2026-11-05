@@ -377,23 +377,21 @@ inline long double __nextafter(long double from, long double to)
 #elif !defined(RIN_CXX_NEXTAFTER_FORCE_UNKNOWN_FALLBACK) && \
       (defined(__GNUC__) || defined(__clang__))
     /* For an ABI not covered by the raw encodings above, keep the compiler's
-     * long-double representation intact instead of silently narrowing or
-     * trapping.  GCC and Clang lower this builtin to the active ABI's
-     * nextafterl implementation. */
+     * long-double representation intact instead of silently narrowing.
+     * GCC and Clang lower this builtin to the active ABI's nextafterl. */
     return __builtin_nextafterl(from, to);
-#else
-    /* A non-GCC/Clang compiler may expose a long-double ABI for which Rin's
-     * raw encodings are not known and provide no nextafterl builtin.  Do not
-     * turn that public operation into a successful-looking trap.  Preserve
-     * the ordered/NaN/equality contract and return the closest value visible
-     * through the supported binary64 conversion.  This is intentionally a
-     * bounded compatibility fallback: adjacent values that only exist in the
-     * wider representation still require an ABI-specific implementation and
-     * remain tracked by the cmath TODO. */
+#elif defined(RIN_CXX_NEXTAFTER_FORCE_UNKNOWN_FALLBACK)
+    /* Test-only seam for the bounded comparison and NaN propagation path.
+     * Production code without an exact representation or compiler builtin
+     * must never report a narrowed approximation as an adjacent long double. */
     if (from == to) return to;
     if (from != from || to != to) return from + to;
     return static_cast<long double>(
         __nextafter(static_cast<double>(from), static_cast<double>(to)));
+#else
+    (void)from;
+    (void)to;
+    rin_panic("nextafterl is unavailable for this long double ABI");
 #endif
 }
 
