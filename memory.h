@@ -92,7 +92,9 @@ inline T* start_lifetime_storage_checked(StoragePointer storage,
                                          size_t byte_count) noexcept {
     const uintptr_t address = reinterpret_cast<uintptr_t>(storage);
     const uintptr_t maximum = static_cast<uintptr_t>(-1);
-    const size_t known_size = __builtin_object_size(storage, 0);
+    /* Type 1 bounds the closest containing subobject so a larger enclosing
+     * object cannot make bytes beyond the reachable storage look valid. */
+    const size_t known_size = __builtin_object_size(storage, 1);
     if (!storage || address % alignof(T) != 0u ||
         byte_count > maximum - address ||
         (known_size != static_cast<size_t>(-1) &&
