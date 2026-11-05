@@ -1704,6 +1704,33 @@ inline constexpr bool is_aggregate_v = is_aggregate<T>::value;
 #endif
 
 /* ═══════════════════════════════════════════════════════════════
+ * is_implicit_lifetime (C++23)
+ * ═══════════════════════════════════════════════════════════════*/
+
+#if __cplusplus >= 202002L
+#if defined(__RCC__)
+#define RIN_LIBCXX_HAS_IMPLICIT_LIFETIME_TRAIT 1
+#elif defined(__has_builtin)
+#if __has_builtin(__is_implicit_lifetime)
+#define RIN_LIBCXX_HAS_IMPLICIT_LIFETIME_TRAIT 1
+#endif
+#endif
+#if defined(RIN_LIBCXX_HAS_IMPLICIT_LIFETIME_TRAIT)
+#ifndef __cpp_lib_is_implicit_lifetime
+#define __cpp_lib_is_implicit_lifetime 202302L
+#endif
+template<typename T>
+struct is_implicit_lifetime
+    : integral_constant<bool, __is_implicit_lifetime(T)> {};
+
+template<typename T>
+inline constexpr bool is_implicit_lifetime_v =
+    is_implicit_lifetime<T>::value;
+#undef RIN_LIBCXX_HAS_IMPLICIT_LIFETIME_TRAIT
+#endif
+#endif
+
+/* ═══════════════════════════════════════════════════════════════
  * has_unique_object_representations (C++17)
  * ═══════════════════════════════════════════════════════════════*/
 

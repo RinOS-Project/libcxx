@@ -282,6 +282,16 @@
 #define __cpp_lib_has_unique_object_representations 201606L
 #define __cpp_lib_is_aggregate                201703L
 #if __cplusplus >= 202002L
+#if defined(__RCC__)
+#define __cpp_lib_is_implicit_lifetime        202302L
+#define __cpp_lib_start_lifetime_as           202207L
+#elif defined(__has_builtin)
+#if __has_builtin(__is_implicit_lifetime)
+#define __cpp_lib_is_implicit_lifetime        202302L
+#endif
+#endif
+#endif
+#if __cplusplus >= 202002L
 #define __cpp_lib_variant                   202106L
 #else
 #define __cpp_lib_variant                   202102L
