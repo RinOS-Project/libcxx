@@ -836,7 +836,9 @@ public:
     void reshape(hive_limits block_limits) {
         validate_limits(block_limits);
         bool needs_reallocation = false;
-        for (Block* block = head_; block; block = block->next) {
+        Block* block = head_;
+        while (block) {
+            Block* next = block->next;
             if (block->capacity < block_limits.min ||
                 block->capacity > block_limits.max) {
                 if (block->live) needs_reallocation = true;
@@ -846,6 +848,7 @@ public:
                     destroy_block(block);
                 }
             }
+            block = next;
         }
         if (!needs_reallocation) {
             limits_ = block_limits;
