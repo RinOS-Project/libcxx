@@ -24,17 +24,19 @@ constexpr auto allocator_construction_get(Tuple&& value)
     return get<Index>(std::forward<Tuple>(value));
 }
 
-template<typename Tuple, typename = void>
+template<typename T>
 struct is_allocator_construction_pair_like : false_type {};
 
-template<typename Tuple>
-struct is_allocator_construction_pair_like<
-    Tuple,
-    void_t<decltype(tuple_size<remove_cvref_t<Tuple>>::value),
-           decltype(allocator_construction_get<0>(declval<Tuple>())),
-           decltype(allocator_construction_get<1>(declval<Tuple>()))>>
-    : integral_constant<bool,
-          tuple_size<remove_cvref_t<Tuple>>::value == 2> {};
+template<typename First, typename Second>
+struct is_allocator_construction_pair_like<pair<First, Second>> : true_type {};
+
+template<typename... Types>
+struct is_allocator_construction_pair_like<tuple<Types...>>
+    : integral_constant<bool, sizeof...(Types) == 2> {};
+
+template<typename Element, size_t Size>
+struct is_allocator_construction_pair_like<array<Element, Size>>
+    : integral_constant<bool, Size == 2> {};
 
 template<typename Pair, typename Alloc, typename Source>
 struct allocator_pair_constructor {
@@ -79,7 +81,8 @@ constexpr auto uses_allocator_construction_args(
 template<typename T, typename Alloc, typename PairLike,
          typename enable_if<
              detail::is_allocator_construction_pair<remove_cv_t<T>>::value &&
-                 detail::is_allocator_construction_pair_like<PairLike&&>::value,
+                 detail::is_allocator_construction_pair_like<
+                     remove_cvref_t<PairLike>>::value,
              int>::type = 0>
 constexpr auto uses_allocator_construction_args(
     const Alloc& alloc, PairLike&& value) noexcept;
@@ -87,7 +90,8 @@ constexpr auto uses_allocator_construction_args(
 template<typename T, typename Alloc, typename Source,
          typename enable_if<
              detail::is_allocator_construction_pair<remove_cv_t<T>>::value &&
-                 !detail::is_allocator_construction_pair_like<Source&&>::value,
+                 !detail::is_allocator_construction_pair_like<
+                     remove_cvref_t<Source>>::value,
              int>::type = 0>
 constexpr auto uses_allocator_construction_args(
     const Alloc& alloc, Source&& value) noexcept;
