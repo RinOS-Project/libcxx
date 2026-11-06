@@ -1854,9 +1854,29 @@ private:
     static void __multiply_halves(result_type left, result_type right,
                                   result_type& high,
                                   result_type& low) noexcept {
-        if constexpr (w == 1u) {
-            low = static_cast<result_type>(left & right);
+        const result_type mask = __word_mask();
+        left &= mask;
+        right &= mask;
+        if constexpr ((w & 1u) != 0u) {
+            /* Split multiplication into w-bit limbs.  The equal-half fast
+             * path below assumes w is even; this bounded shift-add path also
+             * covers odd word widths and avoids a wider-integer dependency. */
             high = 0u;
+            low = 0u;
+            for (size_t bit = 0u; bit < w; ++bit) {
+                if (((right >> bit) & static_cast<result_type>(1u)) == 0u)
+                    continue;
+                const result_type add_low = static_cast<result_type>(
+                    left << bit) & mask;
+                const result_type add_high = bit == 0u
+                    ? static_cast<result_type>(0u)
+                    : static_cast<result_type>(left >> (w - bit)) & mask;
+                const bool carry =
+                    add_low > static_cast<result_type>(mask - low);
+                low = static_cast<result_type>(low + add_low) & mask;
+                high = static_cast<result_type>(
+                    high + add_high + (carry ? 1u : 0u)) & mask;
+            }
         } else {
             constexpr size_t half_width = w / 2u;
             constexpr unsigned long long half_mask =
@@ -1884,8 +1904,8 @@ private:
                 (cross_left >> half_width) +
                 (cross_right >> half_width) +
                 (middle >> half_width);
-            low = static_cast<result_type>(low_value) & __word_mask();
-            high = static_cast<result_type>(high_value) & __word_mask();
+            low = static_cast<result_type>(low_value) & mask;
+            high = static_cast<result_type>(high_value) & mask;
         }
     }
 
