@@ -240,6 +240,14 @@
 #define __cpp_lib_string_subview 202506L
 #endif
 
+/* P2546R5 is available for RinOS freestanding user programs with the
+ * matching C++26 header and ptrace-backed debugger query. */
+#if defined(__cplusplus) && `\
+    (__cplusplus > 202302L || defined(RIN_ENABLE_CXX26_DEBUGGING)) && `\
+    defined(RIN_FREESTANDING) && defined(RIN_USERSPACE)
+#define __cpp_lib_debugging 202403L
+#endif
+
 /* Heterogeneous lookup for ordered associative containers was standardized
  * in C++14.  Publish this independently of the C++17 node-handle block so
  * C++14 consumers can gate find/count/bound operations portably. */
