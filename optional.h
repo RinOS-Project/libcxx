@@ -34,6 +34,13 @@
 #define RINXX_OPTIONAL_REFERENCE_ENABLED 1
 #endif
 
+#if defined(__cplusplus) && __cplusplus > 202002L && \
+    (__cplusplus > 202302L || \
+     defined(RIN_ENABLE_CXX26_OPTIONAL_RANGE_SUPPORT))
+#define __cpp_lib_optional_range_support 202406L
+#define RINXX_OPTIONAL_RANGE_SUPPORT_ENABLED 1
+#endif
+
 namespace std {
 
 /* ═══════════════════════════════════════════════════════════════
@@ -466,6 +473,10 @@ class optional : private
 
 public:
     using value_type = T;
+#if defined(RINXX_OPTIONAL_RANGE_SUPPORT_ENABLED)
+    using iterator = T*;
+    using const_iterator = const T*;
+#endif
 
     /* デフォルトコンストラクタ */
     constexpr optional() noexcept : storage() {}
@@ -836,6 +847,26 @@ public:
     constexpr T* operator->() noexcept { return &(this->value_); }
     constexpr const T* operator->() const noexcept { return &(this->value_); }
 
+#if defined(RINXX_OPTIONAL_RANGE_SUPPORT_ENABLED)
+    constexpr iterator begin() noexcept {
+        return this->has_value_ ? std::addressof(this->value_) : nullptr;
+    }
+
+    constexpr const_iterator begin() const noexcept {
+        return this->has_value_ ? std::addressof(this->value_) : nullptr;
+    }
+
+    constexpr iterator end() noexcept {
+        iterator first = begin();
+        return first ? first + 1 : first;
+    }
+
+    constexpr const_iterator end() const noexcept {
+        const_iterator first = begin();
+        return first ? first + 1 : first;
+    }
+#endif
+
     template<typename U>
     constexpr T value_or(U&& default_val) const & {
         static_assert(is_copy_constructible<T>::value,
@@ -1065,6 +1096,7 @@ private:
         this->has_value_ = true;
     }
 };
+#undef RINXX_OPTIONAL_RANGE_SUPPORT_ENABLED
 
 #if defined(RINXX_OPTIONAL_REFERENCE_ENABLED)
 /* C++26 non-owning reference optional. Assignment copies the binding, never
@@ -1247,7 +1279,8 @@ template<typename T>
 #if __cplusplus >= 202002L
 constexpr void swap(optional<T>& lhs, optional<T>& rhs)
     noexcept(noexcept(lhs.swap(rhs)))
-    requires (is_move_constructible<T>::value && is_swappable<T>::value) {
+    requires (is_lvalue_reference<T>::value ||
+              (is_move_constructible<T>::value && is_swappable<T>::value)) {
     lhs.swap(rhs);
 }
 #else

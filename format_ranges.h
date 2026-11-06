@@ -107,6 +107,14 @@ inline constexpr range_format format_kind<R> = [] {
     }
 }();
 
+#if defined(__cplusplus) && __cplusplus > 202002L && \
+    (__cplusplus > 202302L || \
+     defined(RIN_ENABLE_CXX26_OPTIONAL_RANGE_SUPPORT))
+template<typename T>
+inline constexpr range_format format_kind<optional<T>> =
+    range_format::disabled;
+#endif
+
 namespace detail {
 
 template<typename CharT>
