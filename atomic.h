@@ -1328,15 +1328,33 @@ public:
 
 #if __cplusplus > 202302L || defined(RIN_ENABLE_CXX26_ATOMIC_MIN_MAX)
     template<typename U = T>
-    typename enable_if<__detail::__atomic_minmax_enabled<U>::value, U>::type
+    typename enable_if<is_same<U, T>::value &&
+                       __detail::__atomic_minmax_enabled<U>::value, U>::type
     fetch_max(U arg, memory_order order = memory_order_seq_cst) noexcept {
         return __detail::__atomic_minmax_update(*this, arg, order, true);
     }
 
     template<typename U = T>
-    typename enable_if<__detail::__atomic_minmax_enabled<U>::value, U>::type
+    typename enable_if<is_same<U, T>::value &&
+                       __detail::__atomic_minmax_enabled<U>::value &&
+                       __detail::__is_lock_free_type<U>::value, U>::type
+    fetch_max(U arg, memory_order order = memory_order_seq_cst) volatile noexcept {
+        return const_cast<atomic<T>*>(this)->fetch_max(arg, order);
+    }
+
+    template<typename U = T>
+    typename enable_if<is_same<U, T>::value &&
+                       __detail::__atomic_minmax_enabled<U>::value, U>::type
     fetch_min(U arg, memory_order order = memory_order_seq_cst) noexcept {
         return __detail::__atomic_minmax_update(*this, arg, order, false);
+    }
+
+    template<typename U = T>
+    typename enable_if<is_same<U, T>::value &&
+                       __detail::__atomic_minmax_enabled<U>::value &&
+                       __detail::__is_lock_free_type<U>::value, U>::type
+    fetch_min(U arg, memory_order order = memory_order_seq_cst) volatile noexcept {
+        return const_cast<atomic<T>*>(this)->fetch_min(arg, order);
     }
 
     template<typename U = T>
@@ -1515,15 +1533,27 @@ public:
 
 #if __cplusplus > 202302L || defined(RIN_ENABLE_CXX26_ATOMIC_MIN_MAX)
     template<typename U = T>
-    typename enable_if<is_object<U>::value, U*>::type
+    typename enable_if<is_same<U, T>::value && is_object<U>::value, U*>::type
     fetch_max(U* arg, memory_order order = memory_order_seq_cst) noexcept {
         return __detail::__atomic_minmax_update(*this, arg, order, true);
     }
 
     template<typename U = T>
-    typename enable_if<is_object<U>::value, U*>::type
+    typename enable_if<is_same<U, T>::value && is_object<U>::value, U*>::type
+    fetch_max(U* arg, memory_order order = memory_order_seq_cst) volatile noexcept {
+        return const_cast<atomic<T*>*>(this)->fetch_max(arg, order);
+    }
+
+    template<typename U = T>
+    typename enable_if<is_same<U, T>::value && is_object<U>::value, U*>::type
     fetch_min(U* arg, memory_order order = memory_order_seq_cst) noexcept {
         return __detail::__atomic_minmax_update(*this, arg, order, false);
+    }
+
+    template<typename U = T>
+    typename enable_if<is_same<U, T>::value && is_object<U>::value, U*>::type
+    fetch_min(U* arg, memory_order order = memory_order_seq_cst) volatile noexcept {
+        return const_cast<atomic<T*>*>(this)->fetch_min(arg, order);
     }
 
     template<typename U = T>
@@ -2102,13 +2132,15 @@ public:
 
 #if __cplusplus > 202302L || defined(RIN_ENABLE_CXX26_ATOMIC_MIN_MAX)
     template<typename U = T>
-    typename enable_if<__detail::__atomic_minmax_enabled<U>::value, U>::type
+    typename enable_if<is_same<U, T>::value &&
+                       __detail::__atomic_minmax_enabled<U>::value, U>::type
     fetch_max(U arg, memory_order order = memory_order_seq_cst) const noexcept {
         return __detail::__atomic_minmax_update(*this, arg, order, true);
     }
 
     template<typename U = T>
-    typename enable_if<__detail::__atomic_minmax_enabled<U>::value, U>::type
+    typename enable_if<is_same<U, T>::value &&
+                       __detail::__atomic_minmax_enabled<U>::value, U>::type
     fetch_min(U arg, memory_order order = memory_order_seq_cst) const noexcept {
         return __detail::__atomic_minmax_update(*this, arg, order, false);
     }
@@ -2392,8 +2424,23 @@ atomic_fetch_max(atomic<T>* obj, T arg) noexcept {
 }
 
 template<class T>
+typename enable_if<__detail::__atomic_minmax_enabled<T>::value &&
+                   __detail::__is_lock_free_type<T>::value, T>::type
+atomic_fetch_max(volatile atomic<T>* obj, T arg) noexcept {
+    return obj->fetch_max(arg);
+}
+
+template<class T>
 typename enable_if<__detail::__atomic_minmax_enabled<T>::value, T>::type
 atomic_fetch_max_explicit(atomic<T>* obj, T arg, memory_order order) noexcept {
+    return obj->fetch_max(arg, order);
+}
+
+template<class T>
+typename enable_if<__detail::__atomic_minmax_enabled<T>::value &&
+                   __detail::__is_lock_free_type<T>::value, T>::type
+atomic_fetch_max_explicit(volatile atomic<T>* obj, T arg,
+                          memory_order order) noexcept {
     return obj->fetch_max(arg, order);
 }
 
@@ -2404,8 +2451,23 @@ atomic_fetch_min(atomic<T>* obj, T arg) noexcept {
 }
 
 template<class T>
+typename enable_if<__detail::__atomic_minmax_enabled<T>::value &&
+                   __detail::__is_lock_free_type<T>::value, T>::type
+atomic_fetch_min(volatile atomic<T>* obj, T arg) noexcept {
+    return obj->fetch_min(arg);
+}
+
+template<class T>
 typename enable_if<__detail::__atomic_minmax_enabled<T>::value, T>::type
 atomic_fetch_min_explicit(atomic<T>* obj, T arg, memory_order order) noexcept {
+    return obj->fetch_min(arg, order);
+}
+
+template<class T>
+typename enable_if<__detail::__atomic_minmax_enabled<T>::value &&
+                   __detail::__is_lock_free_type<T>::value, T>::type
+atomic_fetch_min_explicit(volatile atomic<T>* obj, T arg,
+                          memory_order order) noexcept {
     return obj->fetch_min(arg, order);
 }
 
