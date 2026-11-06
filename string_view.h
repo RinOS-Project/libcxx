@@ -708,7 +708,7 @@ inline namespace string_view_literals {
 }
 }
 
-#if defined(RINCXX_STRING_H) && __cplusplus >= 202002L
+#if (defined(RINCXX_STRING_H) || defined(RINCXX_EXCEPTION_H)) && __cplusplus >= 202002L
 template<typename CharT, typename Traits, typename Allocator>
 bool basic_string<CharT, Traits, Allocator>::starts_with(
     basic_string_view<CharT, Traits> sv) const noexcept {
@@ -725,7 +725,7 @@ bool basic_string<CharT, Traits, Allocator>::ends_with(
 }
 #endif
 
-#if defined(RINCXX_STRING_H) && __cplusplus >= 201703L
+#if (defined(RINCXX_STRING_H) || defined(RINCXX_EXCEPTION_H)) && __cplusplus >= 201703L
 /* basic_string can only name basic_string_view after this class has been
  * completed: string_view itself reaches string.h through exception.h. */
 template<typename CharT, typename Traits, typename Allocator>
@@ -1042,7 +1042,7 @@ int basic_string<CharT, Traits, Allocator>::compare(
 }
 #endif
 
-#if defined(RINCXX_STRING_H) && __cplusplus > 202002L
+#if (defined(RINCXX_STRING_H) || defined(RINCXX_EXCEPTION_H)) && __cplusplus > 202002L
 template<typename CharT, typename Traits, typename Allocator>
 bool basic_string<CharT, Traits, Allocator>::contains(
     basic_string_view<CharT, Traits> sv) const noexcept {
@@ -1050,7 +1050,7 @@ bool basic_string<CharT, Traits, Allocator>::contains(
 }
 #endif
 
-#if defined(RINCXX_STRING_H) && \
+#if (defined(RINCXX_STRING_H) || defined(RINCXX_EXCEPTION_H)) && \
     (__cplusplus > 202302L || defined(RIN_ENABLE_CXX26_STRING_SUBVIEW))
 template<typename CharT, typename Traits, typename Allocator>
 constexpr basic_string_view<CharT, Traits>
