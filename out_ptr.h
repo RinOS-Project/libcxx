@@ -99,44 +99,47 @@ struct is_object_pointer<T*>
     : integral_constant<bool, !is_function<T>::value> {};
 
 template<typename Smart>
-void prepare_out_ptr(Smart& smart, true_type) {
+constexpr void prepare_out_ptr(Smart& smart, true_type) {
     smart.reset();
 }
 
 template<typename Smart>
-void prepare_out_ptr(Smart& smart, false_type) {
+constexpr void prepare_out_ptr(Smart& smart, false_type) {
     static_assert(is_default_constructible<Smart>::value,
                   "out_ptr requires reset() or a default-constructible owner");
     smart = Smart();
 }
 
 template<typename Smart, typename Pointer>
-Pointer initial_inout_pointer(Smart& smart, true_type) {
+constexpr Pointer initial_inout_pointer(Smart& smart, true_type) {
     return static_cast<Pointer>(smart);
 }
 
 template<typename Smart, typename Pointer>
-auto initial_inout_pointer(Smart& smart, false_type)
+constexpr auto initial_inout_pointer(Smart& smart, false_type)
     -> decltype(static_cast<Pointer>(smart.get())) {
     return static_cast<Pointer>(smart.get());
 }
 
 template<typename Pointer>
-Pointer output_pointer_value(const Pointer& pointer, void*, bool, false_type) {
+constexpr Pointer output_pointer_value(
+    const Pointer& pointer, void*, bool, false_type) {
     return pointer;
 }
 
 template<typename Pointer>
-Pointer output_pointer_value(const Pointer& pointer, void* void_pointer,
-                             bool used_void_pointer, true_type) {
+constexpr Pointer output_pointer_value(
+    const Pointer& pointer, void* void_pointer,
+    bool used_void_pointer, true_type) {
     return used_void_pointer ? static_cast<Pointer>(void_pointer) : pointer;
 }
 
 template<typename Smart, typename Pointer, typename SmartPointer,
          typename Tuple, size_t... Indices>
-void commit_out_pointer(Smart& smart, const Pointer& pointer,
-                        void* void_pointer, bool used_void_pointer,
-                        Tuple& arguments, index_sequence<Indices...>) {
+constexpr void commit_out_pointer(
+    Smart& smart, const Pointer& pointer, void* void_pointer,
+    bool used_void_pointer, Tuple& arguments,
+    index_sequence<Indices...>) {
     const Pointer output = output_pointer_value(
         pointer, void_pointer, used_void_pointer,
         integral_constant<bool, is_object_pointer<Pointer>::value>{});
@@ -162,10 +165,10 @@ void commit_out_pointer(Smart& smart, const Pointer& pointer,
 }
 
 template<typename Smart, typename Pointer, typename Tuple, size_t... Indices>
-void commit_inout_pointer(Smart& smart, const Pointer& pointer,
-                          void* void_pointer, bool used_void_pointer,
-                          bool released, Tuple& arguments,
-                          index_sequence<Indices...>) {
+constexpr void commit_inout_pointer(
+    Smart& smart, const Pointer& pointer, void* void_pointer,
+    bool used_void_pointer, bool released, Tuple& arguments,
+    index_sequence<Indices...>) {
     if constexpr (is_pointer<Smart>::value) {
         static_assert(sizeof...(Indices) == 0,
                       "raw pointer inout_ptr does not accept reset arguments");
@@ -214,7 +217,7 @@ class out_ptr_t {
     mutable bool used_void_pointer_;
 
 public:
-    explicit out_ptr_t(Smart& smart, Args... args)
+    constexpr explicit out_ptr_t(Smart& smart, Args... args)
         : smart_(smart), arguments_(forward<Args>(args)...), pointer_(),
           void_pointer_(nullptr), used_void_pointer_(false) {
         static_assert(!__out_ptr_detail::is_shared_ptr<Smart>::value ||
@@ -230,7 +233,7 @@ public:
     out_ptr_t& operator=(const out_ptr_t&) = delete;
     out_ptr_t& operator=(out_ptr_t&&) = delete;
 
-    ~out_ptr_t() {
+    constexpr ~out_ptr_t() {
         using smart_pointer = typename __out_ptr_detail::pointer_of_or<
             Smart, Pointer>::type;
         __out_ptr_detail::commit_out_pointer<
@@ -239,7 +242,7 @@ public:
                 arguments_, make_index_sequence<sizeof...(Args)>{});
     }
 
-    operator Pointer*() const noexcept {
+    constexpr operator Pointer*() const noexcept {
         return addressof(pointer_);
     }
 
@@ -266,7 +269,7 @@ class inout_ptr_t {
     bool released_;
 
 public:
-    explicit inout_ptr_t(Smart& smart, Args... args)
+    constexpr explicit inout_ptr_t(Smart& smart, Args... args)
         : smart_(smart), arguments_(forward<Args>(args)...),
           pointer_(__out_ptr_detail::initial_inout_pointer<Pointer>(
               smart, integral_constant<bool, is_pointer<Smart>::value>{})),
@@ -283,13 +286,13 @@ public:
     inout_ptr_t& operator=(const inout_ptr_t&) = delete;
     inout_ptr_t& operator=(inout_ptr_t&&) = delete;
 
-    ~inout_ptr_t() {
+    constexpr ~inout_ptr_t() {
         __out_ptr_detail::commit_inout_pointer<Smart, Pointer>(
                 smart_, pointer_, void_pointer_, used_void_pointer_,
                 released_, arguments_, make_index_sequence<sizeof...(Args)>{});
     }
 
-    operator Pointer*() const noexcept {
+    constexpr operator Pointer*() const noexcept {
         return addressof(pointer_);
     }
 
@@ -307,7 +310,7 @@ public:
 };
 
 template<typename Pointer = void, typename Smart, typename... Args>
-auto out_ptr(Smart& smart, Args&&... args)
+constexpr auto out_ptr(Smart& smart, Args&&... args)
     -> out_ptr_t<Smart,
         typename __out_ptr_detail::select_pointer<Smart, Pointer>::type,
         Args&&...> {
@@ -318,7 +321,7 @@ auto out_ptr(Smart& smart, Args&&... args)
 }
 
 template<typename Pointer = void, typename Smart, typename... Args>
-auto inout_ptr(Smart& smart, Args&&... args)
+constexpr auto inout_ptr(Smart& smart, Args&&... args)
     -> inout_ptr_t<Smart,
         typename __out_ptr_detail::select_pointer<Smart, Pointer>::type,
         Args&&...> {
