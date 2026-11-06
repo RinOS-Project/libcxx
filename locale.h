@@ -7,6 +7,7 @@
 #define RINCXX_LOCALE_H
 
 #include "rincxx.h"
+#include "text_encoding.h"
 #include "string.h"
 #include "memory.h"
 #include "stdexcept.h"
@@ -421,6 +422,13 @@ public:
     string name() const { return name_; }
 
     const char* _name_c_str() const noexcept { return name_.c_str(); }
+
+#if defined(RINCXX_TEXT_ENCODING_ENABLED)
+    text_encoding encoding() const {
+        return text_encoding::__from_locale_name(
+            string_view(name_.data(), name_.size()), text_encoding::id::UTF8);
+    }
+#endif
 
     template<typename Facet>
     const Facet* _find_facet() const noexcept {
