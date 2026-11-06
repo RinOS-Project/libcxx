@@ -30,6 +30,14 @@ namespace std {
 
 namespace detail {
 
+#if defined(RIN_FREESTANDING) && RIN_FREESTANDING
+inline constexpr bool inplace_vector_freestanding = true;
+#elif defined(__STDC_HOSTED__) && !__STDC_HOSTED__
+inline constexpr bool inplace_vector_freestanding = true;
+#else
+inline constexpr bool inplace_vector_freestanding = false;
+#endif
+
 [[noreturn]] inline void inplace_vector_capacity_failure() {
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
     throw bad_alloc();
@@ -124,6 +132,14 @@ private:
         }
     }
 
+    template<typename... Args>
+    constexpr reference construct_back_internal(Args&&... args) {
+        if (size_ == N) detail::inplace_vector_capacity_failure();
+        construct_at(slot(size_), std::forward<Args>(args)...);
+        ++size_;
+        return *slot(size_ - 1);
+    }
+
     template<typename U>
     constexpr iterator insert_one(size_t index, U&& value) {
         if (size_ == N) detail::inplace_vector_capacity_failure();
@@ -158,7 +174,7 @@ private:
         try {
 #endif
             for (; first != last; ++first)
-                emplace_back(*first);
+                construct_back_internal(*first);
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
         } catch (...) {
             clear();
@@ -170,7 +186,11 @@ private:
 public:
     constexpr inplace_vector() noexcept : storage_(), size_(0) {}
 
-    constexpr explicit inplace_vector(size_type count) : inplace_vector() {
+    constexpr explicit inplace_vector(size_type)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr explicit inplace_vector(size_type count)
+        requires (!detail::inplace_vector_freestanding)
+        : inplace_vector() {
         if (count > N) detail::inplace_vector_capacity_failure();
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
         try {
@@ -184,7 +204,10 @@ public:
 #endif
     }
 
+    constexpr inplace_vector(size_type, const T&)
+        requires detail::inplace_vector_freestanding = delete;
     constexpr inplace_vector(size_type count, const T& value)
+        requires (!detail::inplace_vector_freestanding)
         : inplace_vector() {
         if (count > N) detail::inplace_vector_capacity_failure();
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
@@ -199,14 +222,24 @@ public:
 #endif
     }
 
-    template<typename InputIt,
-             typename = enable_if_t<!is_integral<InputIt>::value>>
-    constexpr inplace_vector(InputIt first, InputIt last) : inplace_vector() {
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            detail::inplace_vector_freestanding
+    constexpr inplace_vector(InputIt, Sentinel) = delete;
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            (!detail::inplace_vector_freestanding)
+    constexpr inplace_vector(InputIt first, Sentinel last) : inplace_vector() {
         construct_range(first, last);
     }
 
     template<typename R>
-        requires detail::container_compatible_range<R, T>
+        requires detail::container_compatible_range<R, T> &&
+            detail::inplace_vector_freestanding
+    constexpr inplace_vector(from_range_t, R&&) = delete;
+    template<typename R>
+        requires detail::container_compatible_range<R, T> &&
+            (!detail::inplace_vector_freestanding)
     constexpr inplace_vector(from_range_t, R&& range) : inplace_vector() {
         if constexpr (ranges::sized_range<R>) {
             if (ranges::size(range) > N)
@@ -234,13 +267,13 @@ public:
         : inplace_vector() {
         if constexpr (is_nothrow_move_constructible<T>::value) {
             while (size_ < other.size_)
-                emplace_back(std::move(*other.slot(size_)));
+                construct_back_internal(std::move(*other.slot(size_)));
         } else {
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
             try {
 #endif
                 while (size_ < other.size_) {
-                    emplace_back(std::move(*other.slot(size_)));
+                    construct_back_internal(std::move(*other.slot(size_)));
                 }
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
             } catch (...) {
@@ -252,7 +285,10 @@ public:
         other.clear();
     }
 
-    constexpr inplace_vector(initializer_list<T> values) : inplace_vector() {
+    constexpr inplace_vector(initializer_list<T>)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr inplace_vector(initializer_list<T> values)
+        requires (!detail::inplace_vector_freestanding) : inplace_vector() {
         construct_range(values.begin(), values.end());
     }
 
@@ -271,7 +307,13 @@ public:
         requires (!(is_trivially_destructible<T>::value &&
                     is_trivially_copy_constructible<T>::value &&
                     is_trivially_copy_assignable<T>::value)) {
-        if (this != &other) assign(other.begin(), other.end());
+        if (this != &other) {
+            inplace_vector staged;
+            staged.construct_range(other.begin(), other.end());
+            clear();
+            for (size_type i = 0; i < staged.size_; ++i)
+                construct_back_internal(*staged.slot(i));
+        }
         return *this;
     }
 
@@ -293,13 +335,13 @@ public:
             if constexpr (is_nothrow_move_assignable<T>::value &&
                           is_nothrow_move_constructible<T>::value) {
                 while (size_ < other.size_)
-                    emplace_back(std::move(*other.slot(size_)));
+                    construct_back_internal(std::move(*other.slot(size_)));
             } else {
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
                 try {
 #endif
                     while (size_ < other.size_)
-                        emplace_back(std::move(*other.slot(size_)));
+                        construct_back_internal(std::move(*other.slot(size_)));
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
                 } catch (...) {
                     clear();
@@ -312,13 +354,21 @@ public:
         return *this;
     }
 
-    constexpr inplace_vector& operator=(initializer_list<T> values) {
+    constexpr inplace_vector& operator=(initializer_list<T>)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr inplace_vector& operator=(initializer_list<T> values)
+        requires (!detail::inplace_vector_freestanding) {
         assign(values.begin(), values.end());
         return *this;
     }
 
-    template<typename InputIt, typename Sentinel,
-             typename = enable_if_t<!is_integral<InputIt>::value>>
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            detail::inplace_vector_freestanding
+    constexpr void assign(InputIt, Sentinel) = delete;
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            (!detail::inplace_vector_freestanding)
     constexpr void assign(InputIt first, Sentinel last) {
         inplace_vector staged(first, last);
         clear();
@@ -326,7 +376,10 @@ public:
             emplace_back(std::move(*staged.slot(i)));
     }
 
-    constexpr void assign(size_type count, const T& value) {
+    constexpr void assign(size_type, const T&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr void assign(size_type count, const T& value)
+        requires (!detail::inplace_vector_freestanding) {
         if (count > N) detail::inplace_vector_capacity_failure();
         if (count == 0) {
             clear();
@@ -337,12 +390,18 @@ public:
         while (size_ < count) emplace_back(stable_value);
     }
 
-    constexpr void assign(initializer_list<T> values) {
+    constexpr void assign(initializer_list<T>)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr void assign(initializer_list<T> values)
+        requires (!detail::inplace_vector_freestanding) {
         assign(values.begin(), values.end());
     }
 
     template<typename R>
-        requires detail::container_compatible_range<R, T>
+        requires detail::container_compatible_range<R, T> && detail::inplace_vector_freestanding
+    constexpr void assign_range(R&&) = delete;
+    template<typename R>
+        requires detail::container_compatible_range<R, T> && (!detail::inplace_vector_freestanding)
     constexpr void assign_range(R&& range) {
         inplace_vector staged(from_range, std::forward<R>(range));
         clear();
@@ -372,12 +431,18 @@ public:
     static constexpr size_type max_size() noexcept { return N; }
     static constexpr size_type capacity() noexcept { return N; }
 
-    static constexpr void reserve(size_type requested) {
+    static constexpr void reserve(size_type)
+        requires detail::inplace_vector_freestanding = delete;
+    static constexpr void reserve(size_type requested)
+        requires (!detail::inplace_vector_freestanding) {
         if (requested > N) detail::inplace_vector_capacity_failure();
     }
     static constexpr void shrink_to_fit() noexcept {}
 
-    constexpr void resize(size_type requested) {
+    constexpr void resize(size_type)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr void resize(size_type requested)
+        requires (!detail::inplace_vector_freestanding) {
         if (requested > N) detail::inplace_vector_capacity_failure();
         if (requested < size_) {
             destroy_from(requested);
@@ -396,7 +461,10 @@ public:
 #endif
     }
 
-    constexpr void resize(size_type requested, const T& value) {
+    constexpr void resize(size_type, const T&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr void resize(size_type requested, const T& value)
+        requires (!detail::inplace_vector_freestanding) {
         if (requested > N) detail::inplace_vector_capacity_failure();
         if (requested <= size_) {
             destroy_from(requested);
@@ -422,11 +490,17 @@ public:
     constexpr const_reference operator[](size_type index) const noexcept {
         return *slot(index);
     }
-    constexpr reference at(size_type index) {
+    constexpr reference at(size_type)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr reference at(size_type index)
+        requires (!detail::inplace_vector_freestanding) {
         if (index >= size_) detail::inplace_vector_access_failure();
         return *slot(index);
     }
-    constexpr const_reference at(size_type index) const {
+    constexpr const_reference at(size_type) const
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr const_reference at(size_type index) const
+        requires (!detail::inplace_vector_freestanding) {
         if (index >= size_) detail::inplace_vector_access_failure();
         return *slot(index);
     }
@@ -437,7 +511,9 @@ public:
     constexpr pointer data() noexcept { return slot(0); }
     constexpr const_pointer data() const noexcept { return slot(0); }
 
-    template<typename... Args>
+    template<typename... Args> requires detail::inplace_vector_freestanding
+    constexpr reference emplace_back(Args&&...) = delete;
+    template<typename... Args> requires (!detail::inplace_vector_freestanding)
     constexpr reference emplace_back(Args&&... args) {
         if (size_ == N) detail::inplace_vector_capacity_failure();
         construct_at(slot(size_), std::forward<Args>(args)...);
@@ -445,13 +521,23 @@ public:
         return back();
     }
 
-    constexpr reference push_back(const T& value) { return emplace_back(value); }
-    constexpr reference push_back(T&& value) {
+    constexpr reference push_back(const T&) requires detail::inplace_vector_freestanding = delete;
+    constexpr reference push_back(const T& value)
+        requires (!detail::inplace_vector_freestanding) {
+        return emplace_back(value);
+    }
+    constexpr reference push_back(T&&) requires detail::inplace_vector_freestanding = delete;
+    constexpr reference push_back(T&& value) requires (!detail::inplace_vector_freestanding) {
         return emplace_back(std::move(value));
     }
 
     template<typename R>
-        requires detail::container_compatible_range<R, T>
+        requires detail::container_compatible_range<R, T> &&
+            detail::inplace_vector_freestanding
+    constexpr void append_range(R&&) = delete;
+    template<typename R>
+        requires detail::container_compatible_range<R, T> &&
+            (!detail::inplace_vector_freestanding)
     constexpr void append_range(R&& range) {
         inplace_vector staged(from_range, std::forward<R>(range));
         insert_staged(size_, staged);
@@ -488,7 +574,9 @@ public:
         return *try_push_back(std::move(value));
     }
 
-    template<typename... Args>
+    template<typename... Args> requires detail::inplace_vector_freestanding
+    constexpr iterator emplace(const_iterator, Args&&...) = delete;
+    template<typename... Args> requires (!detail::inplace_vector_freestanding)
     constexpr iterator emplace(const_iterator position, Args&&... args) {
         const size_type index = iterator_index(position);
         if (index == size_) {
@@ -500,21 +588,30 @@ public:
         return insert_one(index, std::move(staged));
     }
 
-    constexpr iterator insert(const_iterator position, const T& value) {
+    constexpr iterator insert(const_iterator, const T&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr iterator insert(const_iterator position, const T& value)
+        requires (!detail::inplace_vector_freestanding) {
         const size_type index = iterator_index(position);
         if (size_ == N) detail::inplace_vector_capacity_failure();
         T staged(value);
         return insert_one(index, std::move(staged));
     }
-    constexpr iterator insert(const_iterator position, T&& value) {
+    constexpr iterator insert(const_iterator, T&&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr iterator insert(const_iterator position, T&& value)
+        requires (!detail::inplace_vector_freestanding) {
         const size_type index = iterator_index(position);
         if (size_ == N) detail::inplace_vector_capacity_failure();
         T staged(std::move(value));
         return insert_one(index, std::move(staged));
     }
 
+    constexpr iterator insert(const_iterator, size_type, const T&)
+        requires detail::inplace_vector_freestanding = delete;
     constexpr iterator insert(const_iterator position, size_type count,
-                              const T& value) {
+                              const T& value)
+        requires (!detail::inplace_vector_freestanding) {
         const size_type index = iterator_index(position);
         if (count > N - size_)
             detail::inplace_vector_capacity_failure();
@@ -522,25 +619,37 @@ public:
         return insert_staged(index, staged);
     }
 
-    template<typename InputIt,
-             typename = enable_if_t<!is_integral<InputIt>::value>>
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            detail::inplace_vector_freestanding
+    constexpr iterator insert(const_iterator, InputIt, Sentinel) = delete;
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            (!detail::inplace_vector_freestanding)
     constexpr iterator insert(const_iterator position, InputIt first,
-                              InputIt last) {
+                              Sentinel last) {
         const size_type index = iterator_index(position);
         inplace_vector staged(first, last);
         return insert_staged(index, staged);
     }
 
     template<typename R>
-        requires detail::container_compatible_range<R, T>
+        requires detail::container_compatible_range<R, T> &&
+            detail::inplace_vector_freestanding
+    constexpr iterator insert_range(const_iterator, R&&) = delete;
+    template<typename R>
+        requires detail::container_compatible_range<R, T> &&
+            (!detail::inplace_vector_freestanding)
     constexpr iterator insert_range(const_iterator position, R&& range) {
         const size_type index = iterator_index(position);
         inplace_vector staged(from_range, std::forward<R>(range));
         return insert_staged(index, staged);
     }
 
-    constexpr iterator insert(const_iterator position,
-                              initializer_list<T> values) {
+    constexpr iterator insert(const_iterator, initializer_list<T>)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr iterator insert(const_iterator position, initializer_list<T> values)
+        requires (!detail::inplace_vector_freestanding) {
         return insert(position, values.begin(), values.end());
     }
 
@@ -572,12 +681,12 @@ public:
         if (size_ < other.size_) {
             const size_type old_other_size = other.size_;
             while (size_ < old_other_size)
-                emplace_back(std::move(*other.slot(size_)));
+                construct_back_internal(std::move(*other.slot(size_)));
             other.destroy_from(shared);
         } else if (other.size_ < size_) {
             const size_type old_size = size_;
             while (other.size_ < old_size)
-                other.emplace_back(std::move(*slot(other.size_)));
+                other.construct_back_internal(std::move(*slot(other.size_)));
             destroy_from(shared);
         }
     }
@@ -638,17 +747,37 @@ public:
     using const_reverse_iterator = std::reverse_iterator<const_iterator>;
 
     constexpr inplace_vector() noexcept = default;
-    constexpr explicit inplace_vector(size_type count) { fail_if_nonempty(count); }
-    constexpr inplace_vector(size_type count, const T&) { fail_if_nonempty(count); }
+    constexpr explicit inplace_vector(size_type)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr explicit inplace_vector(size_type count)
+        requires (!detail::inplace_vector_freestanding) {
+        fail_if_nonempty(count);
+    }
+    constexpr inplace_vector(size_type, const T&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr inplace_vector(size_type count, const T&)
+        requires (!detail::inplace_vector_freestanding) {
+        fail_if_nonempty(count);
+    }
 
-    template<typename InputIt,
-             typename = enable_if_t<!is_integral<InputIt>::value>>
-    constexpr inplace_vector(InputIt first, InputIt last) {
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            detail::inplace_vector_freestanding
+    constexpr inplace_vector(InputIt, Sentinel) = delete;
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            (!detail::inplace_vector_freestanding)
+    constexpr inplace_vector(InputIt first, Sentinel last) {
         if (first != last) detail::inplace_vector_capacity_failure();
     }
 
     template<typename R>
-        requires detail::container_compatible_range<R, T>
+        requires detail::container_compatible_range<R, T> &&
+            detail::inplace_vector_freestanding
+    constexpr inplace_vector(from_range_t, R&&) = delete;
+    template<typename R>
+        requires detail::container_compatible_range<R, T> &&
+            (!detail::inplace_vector_freestanding)
     constexpr inplace_vector(from_range_t, R&& range) {
         auto first = ranges::begin(range);
         auto last = ranges::end(range);
@@ -658,27 +787,51 @@ public:
 
     constexpr inplace_vector(const inplace_vector&) noexcept = default;
     constexpr inplace_vector(inplace_vector&&) noexcept = default;
-    constexpr inplace_vector(initializer_list<T> values) {
+    constexpr inplace_vector(initializer_list<T>)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr inplace_vector(initializer_list<T> values)
+        requires (!detail::inplace_vector_freestanding) {
         if (values.size()) detail::inplace_vector_capacity_failure();
     }
     constexpr inplace_vector& operator=(const inplace_vector&) noexcept = default;
     constexpr inplace_vector& operator=(inplace_vector&&) noexcept = default;
-    constexpr inplace_vector& operator=(initializer_list<T> values) {
+    constexpr inplace_vector& operator=(initializer_list<T>)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr inplace_vector& operator=(initializer_list<T> values)
+        requires (!detail::inplace_vector_freestanding) {
         if (values.size()) detail::inplace_vector_capacity_failure();
         return *this;
     }
 
-    template<typename InputIt,
-             typename = enable_if_t<!is_integral<InputIt>::value>>
-    constexpr void assign(InputIt first, InputIt last) {
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            detail::inplace_vector_freestanding
+    constexpr void assign(InputIt, Sentinel) = delete;
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            (!detail::inplace_vector_freestanding)
+    constexpr void assign(InputIt first, Sentinel last) {
         if (first != last) detail::inplace_vector_capacity_failure();
     }
-    constexpr void assign(size_type count, const T&) { fail_if_nonempty(count); }
-    constexpr void assign(initializer_list<T> values) {
+    constexpr void assign(size_type, const T&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr void assign(size_type count, const T&)
+        requires (!detail::inplace_vector_freestanding) {
+        fail_if_nonempty(count);
+    }
+    constexpr void assign(initializer_list<T>)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr void assign(initializer_list<T> values)
+        requires (!detail::inplace_vector_freestanding) {
         if (values.size()) detail::inplace_vector_capacity_failure();
     }
     template<typename R>
-        requires detail::container_compatible_range<R, T>
+        requires detail::container_compatible_range<R, T> &&
+            detail::inplace_vector_freestanding
+    constexpr void assign_range(R&&) = delete;
+    template<typename R>
+        requires detail::container_compatible_range<R, T> &&
+            (!detail::inplace_vector_freestanding)
     constexpr void assign_range(R&& range) {
         auto first = ranges::begin(range);
         auto last = ranges::end(range);
@@ -707,15 +860,40 @@ public:
     constexpr size_type size() const noexcept { return 0; }
     static constexpr size_type max_size() noexcept { return 0; }
     static constexpr size_type capacity() noexcept { return 0; }
-    static constexpr void reserve(size_type requested) { fail_if_nonempty(requested); }
+    static constexpr void reserve(size_type)
+        requires detail::inplace_vector_freestanding = delete;
+    static constexpr void reserve(size_type requested)
+        requires (!detail::inplace_vector_freestanding) {
+        fail_if_nonempty(requested);
+    }
     static constexpr void shrink_to_fit() noexcept {}
-    constexpr void resize(size_type requested) { fail_if_nonempty(requested); }
-    constexpr void resize(size_type requested, const T&) { fail_if_nonempty(requested); }
+    constexpr void resize(size_type)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr void resize(size_type requested)
+        requires (!detail::inplace_vector_freestanding) {
+        fail_if_nonempty(requested);
+    }
+    constexpr void resize(size_type, const T&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr void resize(size_type requested, const T&)
+        requires (!detail::inplace_vector_freestanding) {
+        fail_if_nonempty(requested);
+    }
 
     constexpr reference operator[](size_type) noexcept { __builtin_trap(); }
     constexpr const_reference operator[](size_type) const noexcept { __builtin_trap(); }
-    constexpr reference at(size_type) { detail::inplace_vector_access_failure(); }
-    constexpr const_reference at(size_type) const { detail::inplace_vector_access_failure(); }
+    constexpr reference at(size_type)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr reference at(size_type)
+        requires (!detail::inplace_vector_freestanding) {
+        detail::inplace_vector_access_failure();
+    }
+    constexpr const_reference at(size_type) const
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr const_reference at(size_type) const
+        requires (!detail::inplace_vector_freestanding) {
+        detail::inplace_vector_access_failure();
+    }
     constexpr reference front() noexcept { __builtin_trap(); }
     constexpr const_reference front() const noexcept { __builtin_trap(); }
     constexpr reference back() noexcept { __builtin_trap(); }
@@ -723,12 +901,29 @@ public:
     constexpr pointer data() noexcept { return nullptr; }
     constexpr const_pointer data() const noexcept { return nullptr; }
 
-    template<typename... Args>
+    template<typename... Args> requires detail::inplace_vector_freestanding
+    constexpr reference emplace_back(Args&&...) = delete;
+    template<typename... Args> requires (!detail::inplace_vector_freestanding)
     constexpr reference emplace_back(Args&&...) { detail::inplace_vector_capacity_failure(); }
-    constexpr reference push_back(const T&) { detail::inplace_vector_capacity_failure(); }
-    constexpr reference push_back(T&&) { detail::inplace_vector_capacity_failure(); }
+    constexpr reference push_back(const T&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr reference push_back(const T&)
+        requires (!detail::inplace_vector_freestanding) {
+        detail::inplace_vector_capacity_failure();
+    }
+    constexpr reference push_back(T&&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr reference push_back(T&&)
+        requires (!detail::inplace_vector_freestanding) {
+        detail::inplace_vector_capacity_failure();
+    }
     template<typename R>
-        requires detail::container_compatible_range<R, T>
+        requires detail::container_compatible_range<R, T> &&
+            detail::inplace_vector_freestanding
+    constexpr void append_range(R&&) = delete;
+    template<typename R>
+        requires detail::container_compatible_range<R, T> &&
+            (!detail::inplace_vector_freestanding)
     constexpr void append_range(R&& range) {
         auto first = ranges::begin(range);
         auto last = ranges::end(range);
@@ -748,28 +943,49 @@ public:
     constexpr reference unchecked_push_back(const T&) { __builtin_trap(); }
     constexpr reference unchecked_push_back(T&&) { __builtin_trap(); }
 
-    template<typename... Args>
+    template<typename... Args> requires detail::inplace_vector_freestanding
+    constexpr iterator emplace(const_iterator, Args&&...) = delete;
+    template<typename... Args> requires (!detail::inplace_vector_freestanding)
     constexpr iterator emplace(const_iterator, Args&&...) {
         detail::inplace_vector_capacity_failure();
     }
-    constexpr iterator insert(const_iterator, const T&) {
+    constexpr iterator insert(const_iterator, const T&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr iterator insert(const_iterator, const T&)
+        requires (!detail::inplace_vector_freestanding) {
         detail::inplace_vector_capacity_failure();
     }
-    constexpr iterator insert(const_iterator, T&&) {
+    constexpr iterator insert(const_iterator, T&&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr iterator insert(const_iterator, T&&)
+        requires (!detail::inplace_vector_freestanding) {
         detail::inplace_vector_capacity_failure();
     }
-    constexpr iterator insert(const_iterator, size_type count, const T&) {
+    constexpr iterator insert(const_iterator, size_type, const T&)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr iterator insert(const_iterator, size_type count, const T&)
+        requires (!detail::inplace_vector_freestanding) {
         fail_if_nonempty(count);
         return nullptr;
     }
-    template<typename InputIt,
-             typename = enable_if_t<!is_integral<InputIt>::value>>
-    constexpr iterator insert(const_iterator, InputIt first, InputIt last) {
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            detail::inplace_vector_freestanding
+    constexpr iterator insert(const_iterator, InputIt, Sentinel) = delete;
+    template<typename InputIt, typename Sentinel>
+        requires input_iterator<InputIt> && sentinel_for<Sentinel, InputIt> &&
+            (!detail::inplace_vector_freestanding)
+    constexpr iterator insert(const_iterator, InputIt first, Sentinel last) {
         if (first != last) detail::inplace_vector_capacity_failure();
         return nullptr;
     }
     template<typename R>
-        requires detail::container_compatible_range<R, T>
+        requires detail::container_compatible_range<R, T> &&
+            detail::inplace_vector_freestanding
+    constexpr iterator insert_range(const_iterator, R&&) = delete;
+    template<typename R>
+        requires detail::container_compatible_range<R, T> &&
+            (!detail::inplace_vector_freestanding)
     constexpr iterator insert_range(const_iterator, R&& range) {
         auto first = ranges::begin(range);
         auto last = ranges::end(range);
@@ -777,7 +993,10 @@ public:
             detail::inplace_vector_capacity_failure();
         return nullptr;
     }
-    constexpr iterator insert(const_iterator position, initializer_list<T> values) {
+    constexpr iterator insert(const_iterator, initializer_list<T>)
+        requires detail::inplace_vector_freestanding = delete;
+    constexpr iterator insert(const_iterator position, initializer_list<T> values)
+        requires (!detail::inplace_vector_freestanding) {
         if (values.size()) detail::inplace_vector_capacity_failure();
         return const_cast<iterator>(position);
     }
