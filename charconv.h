@@ -45,6 +45,11 @@
 #else
 #define __cpp_lib_to_chars 201611L
 #endif
+
+#if __cplusplus > 202002L
+/* P2291R3 makes the integer charconv overloads constant-evaluable. */
+#define __cpp_lib_constexpr_charconv 202207L
+#endif
 namespace std {
 
 /* ===================================================================
