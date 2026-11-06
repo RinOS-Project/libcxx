@@ -27,6 +27,7 @@
 #include "type_traits.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -79,7 +80,7 @@ extern "C" {
         size_t old_length = 0u;
         size_t new_length = 0u;
         RinResult result;
-        if (oldpath == nullptr || newpath == nullptr || source_mtime < 0) {
+        if (oldpath == nullptr || newpath == nullptr) {
             errno = EINVAL;
             return -1;
         }
@@ -3822,7 +3823,7 @@ struct copy_file_workspace {
     char* storage;
     copy_file_workspace() noexcept
         : storage(static_cast<char*>(rin_malloc(
-              copy_file_path_capacity * 3u))) {}
+              copy_file_path_capacity * 5u))) {}
     ~copy_file_workspace() noexcept {
         if (storage) rin_free(storage);
     }
@@ -3836,6 +3837,24 @@ struct copy_file_workspace {
                   storage + copy_file_path_capacity * 2u)
             : nullptr;
     }
+    char* destination_parent() noexcept {
+        return storage ? storage + copy_file_path_capacity * 3u : nullptr;
+    }
+    char* destination_leaf() noexcept {
+        return storage ? storage + copy_file_path_capacity * 4u : nullptr;
+    }
+};
+
+struct copy_parent_directory_guard {
+    int descriptor;
+    explicit copy_parent_directory_guard(int value) noexcept
+        : descriptor(value) {}
+    ~copy_parent_directory_guard() noexcept {
+        if (descriptor >= 0) (void)rin_close(descriptor);
+    }
+    copy_parent_directory_guard(const copy_parent_directory_guard&) = delete;
+    copy_parent_directory_guard& operator=(
+        const copy_parent_directory_guard&) = delete;
 };
 
 /* Follow only the destination's final-component symlink chain. Intermediate
@@ -3989,6 +4008,60 @@ inline bool copy_resolve_destination_path(const char* input, char* output,
     }
 }
 
+inline bool copy_split_destination_path(const char* input, char* parent,
+                                        char* leaf, size_t capacity,
+                                        bool* requires_directory,
+                                        error_code& ec) noexcept {
+    size_t length = 0u;
+    size_t end;
+    size_t separator = static_cast<size_t>(-1);
+    if (!input || !parent || !leaf || !requires_directory || capacity < 2u) {
+        ec = make_error_code(errc::invalid_argument);
+        return false;
+    }
+    while (input[length] != '\0') {
+        if (length + 1u >= capacity) {
+            ec = make_error_code(errc::filename_too_long);
+            return false;
+        }
+        ++length;
+    }
+    if (length == 0u) {
+        ec = make_error_code(errc::no_such_file_or_directory);
+        return false;
+    }
+    *requires_directory = input[length - 1u] == '/';
+    end = length;
+    while (end > 1u && input[end - 1u] == '/') --end;
+    for (size_t index = 0u; index < end; ++index)
+        if (input[index] == '/') separator = index;
+    if (separator == static_cast<size_t>(-1)) {
+        parent[0] = '.';
+        parent[1] = '\0';
+        for (size_t index = 0u; index < end; ++index)
+            leaf[index] = input[index];
+        leaf[end] = '\0';
+    } else if (separator == 0u) {
+        parent[0] = '/';
+        parent[1] = '\0';
+        for (size_t index = 0u; index + 1u < end; ++index)
+            leaf[index] = input[index + 1u];
+        leaf[end - 1u] = '\0';
+    } else {
+        for (size_t index = 0u; index < separator; ++index)
+            parent[index] = input[index];
+        parent[separator] = '\0';
+        for (size_t index = separator + 1u; index < end; ++index)
+            leaf[index - separator - 1u] = input[index];
+        leaf[end - separator - 1u] = '\0';
+    }
+    if (leaf[0] == '\0') {
+        ec = make_error_code(errc::is_a_directory);
+        return false;
+    }
+    return true;
+}
+
 } /* namespace detail */
 
 /* copy_file copies into a private sibling and publishes it only after all
@@ -4024,6 +4097,10 @@ inline bool copy_file(const path& from, const path& to, copy_options options,
     char* destination_text = workspace.destination();
     char* staging = workspace.staging();
     unsigned char* buffer = workspace.buffer();
+    char* destination_parent = workspace.destination_parent();
+    char* destination_leaf = workspace.destination_leaf();
+    detail::copy_parent_directory_guard destination_parent_guard(-1);
+    bool destination_requires_directory = false;
 
     detail::stat_record source = {};
     volatile detail::stat_record* source_view = &source;
@@ -4078,17 +4155,48 @@ inline bool copy_file(const path& from, const path& to, copy_options options,
         (void)rin_close(source_fd);
         return false;
     }
-    detail::stat_record destination = {};
-    volatile detail::stat_record* destination_view = &destination;
-    const int destination_status = rin_stat(destination_text, &destination);
+    if (!detail::copy_split_destination_path(
+            destination_text, destination_parent, destination_leaf,
+            detail::copy_file_path_capacity, &destination_requires_directory,
+            ec)) {
+        (void)rin_close(source_fd);
+        return false;
+    }
+    const int parent_fd = open(
+        destination_parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent_fd < 0) {
+        ec = make_error_code(detail::filesystem_error_from_errno());
+        (void)rin_close(source_fd);
+        return false;
+    }
+    destination_parent_guard.descriptor = parent_fd;
+
+    struct stat destination = {};
+    volatile struct stat* destination_view = &destination;
+    const int destination_status = fstatat(
+        parent_fd, destination_leaf, &destination, AT_SYMLINK_NOFOLLOW);
     if (destination_status != 0 &&
-        detail::filesystem_error_from_errno() != errc::no_such_file_or_directory) {
+        detail::filesystem_error_from_errno() !=
+            errc::no_such_file_or_directory) {
         ec = make_error_code(detail::filesystem_error_from_errno());
         (void)rin_close(source_fd);
         return false;
     }
     const bool destination_exists = destination_status == 0;
+    if (destination_requires_directory) {
+        ec = make_error_code(destination_exists
+            ? ((destination_view->st_mode & 0170000u) == 0040000u
+                   ? errc::is_a_directory : errc::not_a_directory)
+            : errc::no_such_file_or_directory);
+        (void)rin_close(source_fd);
+        return false;
+    }
     if (destination_exists) {
+        if ((destination_view->st_mode & 0170000u) == 0120000u) {
+            ec = make_error_code(errc::resource_unavailable_try_again);
+            (void)rin_close(source_fd);
+            return false;
+        }
         if (destination_view->st_size < 0 ||
             (destination_view->st_mode & 0170000u) != 0100000u) {
             ec = make_error_code((destination_view->st_mode & 0170000u) ==
@@ -4120,6 +4228,7 @@ inline bool copy_file(const path& from, const path& to, copy_options options,
         }
     }
 
+    const char* staging_leaf = nullptr;
     int staging_fd = -1;
     for (unsigned int attempt = 0u; attempt < 8u; ++attempt) {
         if (!detail::copy_staging_path(
@@ -4128,8 +4237,11 @@ inline bool copy_file(const path& from, const path& to, copy_options options,
             (void)rin_close(source_fd);
             return false;
         }
-        staging_fd = rin_open(staging, detail::copy_open_write |
-            detail::copy_open_create | detail::copy_open_exclusive);
+        staging_leaf = staging;
+        for (size_t index = 0u; staging[index] != '\0'; ++index)
+            if (staging[index] == '/') staging_leaf = staging + index + 1u;
+        staging_fd = openat(parent_fd, staging_leaf,
+            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600u);
         if (staging_fd >= 0) break;
         if (errno != EEXIST) {
             ec = make_error_code(detail::filesystem_error_from_errno());
@@ -4177,6 +4289,23 @@ inline bool copy_file(const path& from, const path& to, copy_options options,
             transferred += written;
         }
     }
+    if (okay && fchmod(staging_fd,
+                       static_cast<mode_t>(
+                           source_view->st_mode & 01777u)) != 0) {
+        ec = make_error_code(detail::filesystem_error_from_errno());
+        okay = false;
+    }
+    if (okay) {
+        struct timespec copied_times[2] = {};
+        copied_times[0].tv_sec =
+            static_cast<time_t>(source_view->st_atime);
+        copied_times[1].tv_sec =
+            static_cast<time_t>(source_view->st_mtime);
+        if (futimens(staging_fd, copied_times) != 0) {
+            ec = make_error_code(detail::filesystem_error_from_errno());
+            okay = false;
+        }
+    }
     const int source_close = rin_close(source_fd);
     const errc source_close_error = source_close != 0
         ? detail::filesystem_error_from_errno() : errc::io_error;
@@ -4192,51 +4321,67 @@ inline bool copy_file(const path& from, const path& to, copy_options options,
     }
     if (!okay) {
         if (!ec) ec = make_error_code(errc::io_error);
-        detail::copy_discard_staging_path(staging, ec);
-        return false;
-    }
-
-    /* Publish source metadata with the staged bytes. Applying attributes
-     * before rename keeps an existing destination intact if either update
-     * fails and makes the copied mtime agree with update_existing's check. */
-    if (rin_chmod(staging,
-                  static_cast<unsigned int>(source_view->st_mode & 07777u)) != 0) {
-        ec = make_error_code(detail::filesystem_error_from_errno());
-        detail::copy_discard_staging_path(staging, ec);
-        return false;
-    }
-    if (rin_set_times(staging,
-                      static_cast<long long>(source_view->st_atime),
-                      static_cast<long long>(source_view->st_mtime)) != 0) {
-        ec = make_error_code(detail::filesystem_error_from_errno());
-        detail::copy_discard_staging_path(staging, ec);
+        detail::copy_discard_staging_at(parent_fd, staging_leaf, ec);
         return false;
     }
 
     if (replacement == 0u ||
         replacement == static_cast<unsigned>(copy_options::skip_existing)) {
-        if (rin_link(staging, destination_text) != 0) {
+        if (linkat(parent_fd, staging_leaf, parent_fd, destination_leaf, 0) != 0) {
             const errc publish_error = detail::filesystem_error_from_errno();
-            detail::copy_discard_staging_path(staging, ec);
+            detail::copy_discard_staging_at(parent_fd, staging_leaf, ec);
             if (replacement == static_cast<unsigned>(copy_options::skip_existing) &&
                 publish_error == errc::file_exists && !ec)
                 return false;
             if (!ec) ec = make_error_code(publish_error);
             return false;
         }
-        if (rin_unlink(staging) != 0) {
+        if (unlinkat(parent_fd, staging_leaf, 0) != 0) {
             ec = make_error_code(detail::filesystem_error_from_errno());
             return false;
         }
         return true;
     }
 
-    bool skipped = false;
-    if (!detail::copy_publish_staged_path(
-            staging, destination_text, replacement, source_view->st_mtime,
-            ec, &skipped))
+    int publish_result;
+    if (replacement == static_cast<unsigned>(copy_options::overwrite_existing)) {
+        publish_result = renameat(
+            parent_fd, staging_leaf, parent_fd, destination_leaf);
+    } else if (replacement == static_cast<unsigned>(copy_options::update_existing)) {
+#if defined(RIN_FILESYSTEM_HAS_SDK_PROVIDERS)
+        publish_result = rin_renameat_if_newer(
+            parent_fd, staging_leaf, parent_fd, destination_leaf,
+            static_cast<int64_t>(source_view->st_mtime));
+#else
+#if defined(__GNUC__) || defined(__clang__)
+        if (!rin_rename_if_newer) {
+            ec = make_error_code(errc::function_not_supported);
+            detail::copy_discard_staging_at(parent_fd, staging_leaf, ec);
+            return false;
+        }
+#endif
+        publish_result = rin_rename_if_newer(
+            staging, destination_text, source_view->st_mtime);
+        if (publish_result == 1) {
+            detail::copy_discard_staging_at(parent_fd, staging_leaf, ec);
+            return false;
+        }
+#endif
+    } else {
+        ec = make_error_code(errc::invalid_argument);
+        detail::copy_discard_staging_at(parent_fd, staging_leaf, ec);
         return false;
-    return !skipped;
+    }
+    if (publish_result != 0) {
+        const errc publish_error = detail::filesystem_error_from_errno();
+        detail::copy_discard_staging_at(parent_fd, staging_leaf, ec);
+        if (replacement == static_cast<unsigned>(copy_options::update_existing) &&
+            publish_error == errc::file_exists && !ec)
+            return false;
+        if (!ec) ec = make_error_code(publish_error);
+        return false;
+    }
+    return true;
 }
 
 inline bool copy_file(const path& from, const path& to, error_code& ec) noexcept {
@@ -4345,6 +4490,19 @@ inline bool copy_staging_path(const path& destination, char* output,
 inline void copy_discard_staging_path(const char* staging,
                                       error_code& ec) noexcept {
     if (rin_unlink(staging) == 0) return;
+    const errc cleanup_error = filesystem_error_from_errno();
+    if (cleanup_error != errc::no_such_file_or_directory && !ec)
+        ec = make_error_code(cleanup_error);
+}
+
+inline void copy_discard_staging_at(int parent_fd, const char* staging_leaf,
+                                    error_code& ec) noexcept {
+    if (parent_fd < 0 || !staging_leaf) {
+        if (!ec) ec = make_error_code(errc::invalid_argument);
+        return;
+    }
+    if (unlinkat(parent_fd, staging_leaf, 0) == 0)
+        return;
     const errc cleanup_error = filesystem_error_from_errno();
     if (cleanup_error != errc::no_such_file_or_directory && !ec)
         ec = make_error_code(cleanup_error);
