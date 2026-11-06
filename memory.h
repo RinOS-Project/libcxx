@@ -114,8 +114,13 @@ inline T* start_lifetime_as_object(StoragePointer storage,
 template<typename T, typename StoragePointer>
 inline T* start_lifetime_as_array_impl(StoragePointer storage,
                                        size_t count) noexcept {
-    if (count == 0u || count > static_cast<size_t>(-1) / sizeof(T)) {
+    if (count > static_cast<size_t>(-1) / sizeof(T)) {
         __builtin_trap();
+    }
+    if (count == 0u) {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(storage);
+        if (storage && address % alignof(T) != 0u) __builtin_trap();
+        return static_cast<T*>(storage);
     }
     const size_t byte_count = count * sizeof(T);
     T* array = start_lifetime_storage_checked<T>(storage, byte_count);
@@ -155,32 +160,24 @@ inline const volatile T* start_lifetime_as(
 
 template<typename T>
 inline T* start_lifetime_as_array(void* storage, size_t count) noexcept {
-    static_assert(is_implicit_lifetime<T>::value,
-                  "start_lifetime_as_array requires an implicit-lifetime type");
     return detail::start_lifetime_as_array_impl<T>(storage, count);
 }
 
 template<typename T>
 inline const T* start_lifetime_as_array(const void* storage,
                                         size_t count) noexcept {
-    static_assert(is_implicit_lifetime<T>::value,
-                  "start_lifetime_as_array requires an implicit-lifetime type");
     return detail::start_lifetime_as_array_impl<const T>(storage, count);
 }
 
 template<typename T>
 inline volatile T* start_lifetime_as_array(volatile void* storage,
                                            size_t count) noexcept {
-    static_assert(is_implicit_lifetime<T>::value,
-                  "start_lifetime_as_array requires an implicit-lifetime type");
     return detail::start_lifetime_as_array_impl<volatile T>(storage, count);
 }
 
 template<typename T>
 inline const volatile T* start_lifetime_as_array(
     const volatile void* storage, size_t count) noexcept {
-    static_assert(is_implicit_lifetime<T>::value,
-                  "start_lifetime_as_array requires an implicit-lifetime type");
     return detail::start_lifetime_as_array_impl<const volatile T>(
         storage, count);
 }
