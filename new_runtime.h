@@ -32,8 +32,8 @@ void rin_coro_destroy(void* frame);
 void* rin_coro_handle_from_promise(void* promise);
 void* rin_coro_handle_promise(void* frame);
 void* rin_coro_noop_frame_address(void);
-size_t rin_coro_frame_state(void* frame);
-void rin_coro_frame_set_state(void* frame, size_t state);
+uint64_t rin_coro_frame_state(void* frame);
+void rin_coro_frame_set_state(void* frame, uint64_t state);
 void rin_coro_frame_mark_done(void* frame);
 
 #ifdef __cplusplus
