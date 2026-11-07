@@ -2,9 +2,8 @@
  * RinOS C++ <coroutine> ✿
  * コルーチンサポート (C++20)
  *
- * 注: コルーチンはコンパイラの組み込みサポートが必要
- *     GCC: -fcoroutines フラグが必要
- *     Clang: -fcoroutines-ts または -std=c++20
+ * 注: co_await、co_yield、co_returnにはC++20コルーチン構文の
+ *     コンパイラサポートが必要です。ハンドル操作はRinOSランタイムABIを使います。
  */
 
 #ifndef RINCXX_COROUTINE_H
@@ -14,6 +13,7 @@
 #include "type_traits.h"
 #include "functional.h"
 #include "exception.h"
+#include "new_runtime.h"
 #include "pointer_order.h"
 
 #define RIN_HAS_COROUTINES 0
@@ -95,19 +95,13 @@ struct coroutine_handle<void> {
     /* 完了チェック */
     bool done() const noexcept {
         if (detail::is_noop_frame_address(handle_)) return false;
-#if RIN_HAS_COROUTINES
-        return __builtin_coro_done(handle_);
-#else
-        return true;
-#endif
+        return rin_coro_done(handle_) != 0;
     }
 
     /* 再開 */
     void resume() const {
         if (detail::is_noop_frame_address(handle_)) return;
-#if RIN_HAS_COROUTINES
-        __builtin_coro_resume(handle_);
-#endif
+        rin_coro_resume(handle_);
     }
 
     void operator()() const {
@@ -117,9 +111,7 @@ struct coroutine_handle<void> {
     /* 破棄 */
     void destroy() const {
         if (detail::is_noop_frame_address(handle_)) return;
-#if RIN_HAS_COROUTINES
-        __builtin_coro_destroy(handle_);
-#endif
+        rin_coro_destroy(handle_);
     }
 
     /* 比較 */
@@ -159,23 +151,14 @@ struct coroutine_handle : coroutine_handle<void> {
     /* promise からの変換 */
     static coroutine_handle from_promise(Promise& promise) noexcept {
         coroutine_handle h;
-#if RIN_HAS_COROUTINES
-        h.handle_ = __builtin_coro_promise(&promise, alignof(Promise), true);
-#else
-        (void)promise;
-#endif
+        h.handle_ = rin_coro_handle_from_promise(&promise);
         return h;
     }
 
     /* promise へのアクセス */
     Promise& promise() const {
-#if RIN_HAS_COROUTINES
         return *static_cast<Promise*>(
-            __builtin_coro_promise(handle_, alignof(Promise), false));
-#else
-        /* ダミー - 実際には使用不可 */
-        return *static_cast<Promise*>(handle_);
-#endif
+            rin_coro_handle_promise(handle_));
     }
 
     /* アドレスからの復元 */
@@ -205,14 +188,8 @@ struct coroutine_handle<noop_coroutine_promise> : coroutine_handle<void> {
     constexpr void operator()() const noexcept {}
 
     noop_coroutine_promise& promise() const noexcept {
-#if RIN_HAS_COROUTINES && defined(__clang__)
-        return *static_cast<noop_coroutine_promise*>(
-            __builtin_coro_promise(handle_, alignof(noop_coroutine_promise),
-                                   false));
-#else
         static noop_coroutine_promise promise;
         return promise;
-#endif
     }
 
     constexpr void* address() const noexcept {
@@ -263,61 +240,15 @@ inline void*& noop_frame_slot() noexcept {
     return address;
 }
 
-inline volatile int& noop_frame_initializing() noexcept {
-    static volatile int initializing = 0;
-    return initializing;
-}
-
 inline bool is_noop_frame_address(void* address) noexcept {
     return address &&
            __atomic_load_n(&noop_frame_slot(), __ATOMIC_ACQUIRE) == address;
 }
 
-#if RIN_HAS_COROUTINES && !defined(__clang__)
-struct portable_noop_frame {
-    struct promise_type;
-    coroutine_handle<promise_type> handle;
-
-    struct promise_type {
-        portable_noop_frame get_return_object() noexcept {
-            return portable_noop_frame{
-                coroutine_handle<promise_type>::from_promise(*this)};
-        }
-
-        suspend_always initial_suspend() noexcept { return {}; }
-        suspend_always final_suspend() noexcept { return {}; }
-        void return_void() noexcept {}
-        void unhandled_exception() noexcept { __builtin_trap(); }
-    };
-};
-
-inline portable_noop_frame make_portable_noop_frame() {
-    for (;;) {
-        co_await suspend_always{};
-    }
-}
-#endif
-
 inline void* noop_frame_address() noexcept {
     void* address = __atomic_load_n(&noop_frame_slot(), __ATOMIC_ACQUIRE);
     if (address) return address;
-#if RIN_HAS_COROUTINES && defined(__clang__)
-    address = __builtin_coro_noop();
-#elif RIN_HAS_COROUTINES
-    while (__sync_lock_test_and_set(&noop_frame_initializing(), 1) != 0) {
-    }
-    address = __atomic_load_n(&noop_frame_slot(), __ATOMIC_ACQUIRE);
-    if (!address) {
-        static portable_noop_frame frame = make_portable_noop_frame();
-        address = frame.handle.address();
-        __atomic_store_n(&noop_frame_slot(), address, __ATOMIC_RELEASE);
-    }
-    __sync_lock_release(&noop_frame_initializing());
-    return address;
-#else
-    static char frame;
-    address = &frame;
-#endif
+    address = rin_coro_noop_frame_address();
     __atomic_store_n(&noop_frame_slot(), address, __ATOMIC_RELEASE);
     return address;
 }

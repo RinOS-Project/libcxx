@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "new_runtime.h"
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +17,36 @@ extern void rin_exit(int status) __attribute__((noreturn));
 #endif
 
 static rin_cxx_new_handler_fn rin_cxx_new_handler_state;
+
+typedef struct RinCoroFrameHeader {
+    uint64_t magic;
+    size_t frame_size;
+    size_t promise_offset;
+    size_t state;
+    rin_coro_entry_fn resume_entry;
+    rin_coro_entry_fn destroy_entry;
+    uint32_t flags;
+} RinCoroFrameHeader;
+
+#define RIN_CORO_FRAME_MAGIC UINT64_C(0x52494e434f524f31)
+#define RIN_CORO_FRAME_DONE 1u
+#define RIN_CORO_FRAME_NOOP 2u
+
+static RinCoroFrameHeader* rin_coro_header(void* frame) {
+    RinCoroFrameHeader* header = (RinCoroFrameHeader*)frame;
+    if (!header || header->magic != RIN_CORO_FRAME_MAGIC) return (void*)0;
+    return header;
+}
+
+static void rin_coro_noop_entry(void* frame) {
+    (void)frame;
+}
+
+static RinCoroFrameHeader rin_coro_noop_frame = {
+    RIN_CORO_FRAME_MAGIC, sizeof(RinCoroFrameHeader),
+    sizeof(RinCoroFrameHeader), 0u, rin_coro_noop_entry,
+    rin_coro_noop_entry, RIN_CORO_FRAME_NOOP
+};
 
 static int rin_cxx_valid_alignment(size_t alignment) {
     return alignment >= sizeof(void*) &&
@@ -80,4 +111,100 @@ void* rin_cxx_operator_new_aligned(size_t size, size_t alignment) {
 
 void* rin_cxx_operator_new_aligned_nothrow(size_t size, size_t alignment) {
     return rin_cxx_allocate(size, alignment, 1, 1);
+}
+
+int rin_coro_frame_init(void* frame, size_t frame_size,
+                        size_t promise_offset,
+                        rin_coro_entry_fn resume_entry,
+                        rin_coro_entry_fn destroy_entry) {
+    RinCoroFrameHeader* header = (RinCoroFrameHeader*)frame;
+    void* frame_address = frame;
+    if (!header || frame_size < sizeof(*header) ||
+        promise_offset < sizeof(void*) || promise_offset >= frame_size ||
+        !resume_entry || !destroy_entry) {
+        return 0;
+    }
+    header->magic = RIN_CORO_FRAME_MAGIC;
+    header->frame_size = frame_size;
+    header->promise_offset = promise_offset;
+    header->state = 0u;
+    header->resume_entry = resume_entry;
+    header->destroy_entry = destroy_entry;
+    header->flags = 0u;
+    for (size_t index = 0u; index < sizeof(frame_address); ++index) {
+        ((unsigned char*)frame)[promise_offset - sizeof(frame_address) +
+                                index] =
+            ((const unsigned char*)&frame_address)[index];
+    }
+    return 1;
+}
+
+int rin_coro_done(void* frame) {
+    RinCoroFrameHeader* header = rin_coro_header(frame);
+    return !header || (header->flags & RIN_CORO_FRAME_DONE) != 0u;
+}
+
+void rin_coro_resume(void* frame) {
+    RinCoroFrameHeader* header = rin_coro_header(frame);
+    if (header && !(header->flags & (RIN_CORO_FRAME_DONE |
+                                    RIN_CORO_FRAME_NOOP)) &&
+        header->resume_entry) {
+        header->resume_entry(frame);
+    }
+}
+
+void rin_coro_destroy(void* frame) {
+    RinCoroFrameHeader* header = rin_coro_header(frame);
+    if (header && !(header->flags & RIN_CORO_FRAME_NOOP) &&
+        header->destroy_entry) {
+        header->destroy_entry(frame);
+    }
+}
+
+void* rin_coro_handle_from_promise(void* promise) {
+    void* frame = (void*)0;
+    RinCoroFrameHeader* header;
+    const unsigned char* frame_slot;
+    if (!promise) return (void*)0;
+    frame_slot = (const unsigned char*)promise - sizeof(frame);
+    for (size_t index = 0u; index < sizeof(frame); ++index) {
+        ((unsigned char*)&frame)[index] =
+            frame_slot[index];
+    }
+    header = rin_coro_header(frame);
+    if (!header || (size_t)((unsigned char*)promise -
+                            (unsigned char*)frame) !=
+                       header->promise_offset) {
+        return (void*)0;
+    }
+    return frame;
+}
+
+void* rin_coro_handle_promise(void* frame) {
+    RinCoroFrameHeader* header = rin_coro_header(frame);
+    if (!header || header->promise_offset >= header->frame_size) {
+        return (void*)0;
+    }
+    return (unsigned char*)frame + header->promise_offset;
+}
+
+void* rin_coro_noop_frame_address(void) {
+    return &rin_coro_noop_frame;
+}
+
+size_t rin_coro_frame_state(void* frame) {
+    RinCoroFrameHeader* header = rin_coro_header(frame);
+    return header ? header->state : 0u;
+}
+
+void rin_coro_frame_set_state(void* frame, size_t state) {
+    RinCoroFrameHeader* header = rin_coro_header(frame);
+    if (header && !(header->flags & RIN_CORO_FRAME_DONE)) {
+        header->state = state;
+    }
+}
+
+void rin_coro_frame_mark_done(void* frame) {
+    RinCoroFrameHeader* header = rin_coro_header(frame);
+    if (header) header->flags |= RIN_CORO_FRAME_DONE;
 }
