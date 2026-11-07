@@ -118,8 +118,7 @@
 #define __cpp_lib_semaphore                 201907L
 #define __cpp_lib_jthread                   201911L
 #if defined(__cplusplus) && __cplusplus >= 202002L && \
-    ((defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L) || \
-     (defined(__cpp_coroutines) && __cpp_coroutines >= 201703L))
+    defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L
 #define __cpp_lib_coroutine                 201902L
 #endif
 #define __cpp_lib_atomic_ref                201806L
@@ -208,8 +207,7 @@
 #endif
 #define __cpp_lib_mdspan                      202207L
 #define __cpp_lib_spanstream                  202106L
-#if (defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L) || \
-    (defined(__cpp_coroutines) && __cpp_coroutines >= 201703L)
+#if defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L
 #define __cpp_lib_generator                   202207L
 #endif
 #define __cpp_lib_is_scoped_enum              202011L
