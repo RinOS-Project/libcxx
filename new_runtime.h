@@ -4,6 +4,7 @@
 #define RIN_LIBCXX_NEW_RUNTIME_H
 
 #include "../libc/stddef.h"
+#include <rin/cpp/coroutine_abi.h>
 
 #ifdef __cplusplus
 extern "C" {

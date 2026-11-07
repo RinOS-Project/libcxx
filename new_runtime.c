@@ -18,35 +18,31 @@ extern void rin_exit(int status) __attribute__((noreturn));
 
 static rin_cxx_new_handler_fn rin_cxx_new_handler_state;
 
-typedef struct RinCoroFrameHeader {
-    uint64_t magic;
-    size_t frame_size;
-    size_t promise_offset;
-    size_t state;
-    rin_coro_entry_fn resume_entry;
-    rin_coro_entry_fn destroy_entry;
-    uint32_t flags;
-} RinCoroFrameHeader;
+typedef RinCxxCoroutineFrameHeader RinCoroFrameHeader;
 
-#define RIN_CORO_FRAME_MAGIC UINT64_C(0x52494e434f524f31)
-#define RIN_CORO_FRAME_DONE 1u
-#define RIN_CORO_FRAME_NOOP 2u
+_Static_assert(sizeof(RinCoroFrameHeader) == RIN_CXX_CORO_FRAME_HEADER_SIZE,
+               "coroutine frame header ABI size mismatch");
 
 static RinCoroFrameHeader* rin_coro_header(void* frame) {
     RinCoroFrameHeader* header = (RinCoroFrameHeader*)frame;
-    if (!header || header->magic != RIN_CORO_FRAME_MAGIC) return (void*)0;
+    if (!header || header->magic != RIN_CXX_CORO_FRAME_MAGIC) return (void*)0;
     return header;
 }
 
-static void rin_coro_noop_entry(void* frame) {
-    (void)frame;
+static RinCoroFrameHeader rin_coro_noop_frame = {
+    .magic = RIN_CXX_CORO_FRAME_MAGIC,
+    .frame_size = RIN_CXX_CORO_FRAME_HEADER_SIZE,
+    .promise_offset = RIN_CXX_CORO_FRAME_HEADER_SIZE,
+    .flags = RIN_CXX_CORO_FRAME_NOOP
+};
+
+static uint64_t rin_coro_entry_address(rin_coro_entry_fn entry) {
+    return (uint64_t)(uintptr_t)entry;
 }
 
-static RinCoroFrameHeader rin_coro_noop_frame = {
-    RIN_CORO_FRAME_MAGIC, sizeof(RinCoroFrameHeader),
-    sizeof(RinCoroFrameHeader), 0u, rin_coro_noop_entry,
-    rin_coro_noop_entry, RIN_CORO_FRAME_NOOP
-};
+static rin_coro_entry_fn rin_coro_entry_from_address(uint64_t address) {
+    return (rin_coro_entry_fn)(uintptr_t)address;
+}
 
 static int rin_cxx_valid_alignment(size_t alignment) {
     return alignment >= sizeof(void*) &&
@@ -119,18 +115,19 @@ int rin_coro_frame_init(void* frame, size_t frame_size,
                         rin_coro_entry_fn destroy_entry) {
     RinCoroFrameHeader* header = (RinCoroFrameHeader*)frame;
     void* frame_address = frame;
-    if (!header || frame_size < sizeof(*header) ||
+    if (!header || frame_size < RIN_CXX_CORO_FRAME_HEADER_SIZE ||
         promise_offset < sizeof(void*) || promise_offset >= frame_size ||
         !resume_entry || !destroy_entry) {
         return 0;
     }
-    header->magic = RIN_CORO_FRAME_MAGIC;
+    header->magic = RIN_CXX_CORO_FRAME_MAGIC;
     header->frame_size = frame_size;
     header->promise_offset = promise_offset;
     header->state = 0u;
-    header->resume_entry = resume_entry;
-    header->destroy_entry = destroy_entry;
+    header->resume_entry = rin_coro_entry_address(resume_entry);
+    header->destroy_entry = rin_coro_entry_address(destroy_entry);
     header->flags = 0u;
+    header->reserved = 0u;
     for (size_t index = 0u; index < sizeof(frame_address); ++index) {
         ((unsigned char*)frame)[promise_offset - sizeof(frame_address) +
                                 index] =
@@ -141,23 +138,23 @@ int rin_coro_frame_init(void* frame, size_t frame_size,
 
 int rin_coro_done(void* frame) {
     RinCoroFrameHeader* header = rin_coro_header(frame);
-    return !header || (header->flags & RIN_CORO_FRAME_DONE) != 0u;
+    return !header || (header->flags & RIN_CXX_CORO_FRAME_DONE) != 0u;
 }
 
 void rin_coro_resume(void* frame) {
     RinCoroFrameHeader* header = rin_coro_header(frame);
-    if (header && !(header->flags & (RIN_CORO_FRAME_DONE |
-                                    RIN_CORO_FRAME_NOOP)) &&
+    if (header && !(header->flags & (RIN_CXX_CORO_FRAME_DONE |
+                                    RIN_CXX_CORO_FRAME_NOOP)) &&
         header->resume_entry) {
-        header->resume_entry(frame);
+        rin_coro_entry_from_address(header->resume_entry)(frame);
     }
 }
 
 void rin_coro_destroy(void* frame) {
     RinCoroFrameHeader* header = rin_coro_header(frame);
-    if (header && !(header->flags & RIN_CORO_FRAME_NOOP) &&
+    if (header && !(header->flags & RIN_CXX_CORO_FRAME_NOOP) &&
         header->destroy_entry) {
-        header->destroy_entry(frame);
+        rin_coro_entry_from_address(header->destroy_entry)(frame);
     }
 }
 
@@ -194,17 +191,20 @@ void* rin_coro_noop_frame_address(void) {
 
 size_t rin_coro_frame_state(void* frame) {
     RinCoroFrameHeader* header = rin_coro_header(frame);
-    return header ? header->state : 0u;
+    return header ? (size_t)header->state : 0u;
 }
 
 void rin_coro_frame_set_state(void* frame, size_t state) {
     RinCoroFrameHeader* header = rin_coro_header(frame);
-    if (header && !(header->flags & RIN_CORO_FRAME_DONE)) {
+    if (header && !(header->flags & RIN_CXX_CORO_FRAME_DONE) &&
+        !(header->flags & RIN_CXX_CORO_FRAME_NOOP)) {
         header->state = state;
     }
 }
 
 void rin_coro_frame_mark_done(void* frame) {
     RinCoroFrameHeader* header = rin_coro_header(frame);
-    if (header) header->flags |= RIN_CORO_FRAME_DONE;
+    if (header && !(header->flags & RIN_CXX_CORO_FRAME_NOOP)) {
+        header->flags |= RIN_CXX_CORO_FRAME_DONE;
+    }
 }
