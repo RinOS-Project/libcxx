@@ -10,8 +10,7 @@
 #include "version.h"
 
 #if defined(RIN_LIBCXX_CXX23_DIALECT) && \
-    ((defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L) || \
-     (defined(__cpp_coroutines) && __cpp_coroutines >= 201703L))
+    defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L
 
 #include "coroutine.h"
 #include "exception.h"

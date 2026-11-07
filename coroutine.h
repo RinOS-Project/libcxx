@@ -23,10 +23,6 @@
 #undef RIN_HAS_COROUTINES
 #if defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L
     #define RIN_HAS_COROUTINES 1
-#elif defined(__cpp_coroutines) && __cpp_coroutines >= 201703L
-    #define RIN_HAS_COROUTINES 1
-#elif defined(__GNUC__) && defined(__cpp_impl_coroutine)
-    #define RIN_HAS_COROUTINES 1
 #else
     #define RIN_HAS_COROUTINES 0
 #endif
