@@ -69,11 +69,19 @@ inline void* finish_generator_frame_allocation(
     void* allocation, size_t header_size, size_t alignment,
     generator_allocation_record* record) noexcept {
     if (alignment < alignof(max_align_t)) alignment = alignof(max_align_t);
+    const uintptr_t alignment_value = static_cast<uintptr_t>(alignment);
+    const uintptr_t maximum_address = static_cast<uintptr_t>(-1);
+    if (!allocation || !record || alignment_value == 0u ||
+        static_cast<size_t>(alignment_value) != alignment)
+        return nullptr;
     auto* first = static_cast<unsigned char*>(allocation) + header_size +
                   sizeof(generator_allocation_prefix);
     const uintptr_t address = reinterpret_cast<uintptr_t>(first);
-    const uintptr_t frame_address =
-        (address + alignment - 1) / alignment * alignment;
+    const uintptr_t remainder = address % alignment_value;
+    const uintptr_t padding = remainder == 0u
+        ? 0u : alignment_value - remainder;
+    if (address > maximum_address - padding) return nullptr;
+    const uintptr_t frame_address = address + padding;
     auto* frame = reinterpret_cast<unsigned char*>(frame_address);
     auto* prefix = reinterpret_cast<generator_allocation_prefix*>(
         frame - sizeof(generator_allocation_prefix));
@@ -103,8 +111,11 @@ inline void* allocate_generator_frame(
     if (!allocation) return nullptr;
     auto* record = ::new (allocation) generator_rin_allocation_record{
         {&release_generator_rin_allocation}, allocation};
-    return finish_generator_frame_allocation(allocation,
-        sizeof(generator_rin_allocation_record), alignment, record);
+    void* frame = finish_generator_frame_allocation(
+        allocation, sizeof(generator_rin_allocation_record), alignment,
+        record);
+    if (!frame) release_generator_rin_allocation(record);
+    return frame;
 }
 
 template<class Allocator>
@@ -160,8 +171,10 @@ void* allocate_generator_frame(
         if (!storage) return nullptr;
         auto* record = ::new (static_cast<void*>(storage)) record_type(
             allocator, storage, count);
-        return finish_generator_frame_allocation(storage, sizeof(record_type),
-                                                  alignment, record);
+        void* frame = finish_generator_frame_allocation(
+            storage, sizeof(record_type), alignment, record);
+        if (!frame) record->release(record);
+        return frame;
     } catch (...) {
         if (storage) {
             try {
@@ -178,8 +191,10 @@ void* allocate_generator_frame(
     if (!storage) return nullptr;
     auto* record = ::new (static_cast<void*>(storage)) record_type(
         allocator, storage, count);
-    return finish_generator_frame_allocation(storage, sizeof(record_type),
-                                              alignment, record);
+    void* frame = finish_generator_frame_allocation(
+        storage, sizeof(record_type), alignment, record);
+    if (!frame) record->release(record);
+    return frame;
 #endif
 }
 
