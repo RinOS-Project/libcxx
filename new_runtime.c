@@ -23,7 +23,8 @@ typedef RinCxxCoroutineFrameHeader RinCoroFrameHeader;
 _Static_assert(sizeof(RinCoroFrameHeader) == RIN_CXX_CORO_FRAME_HEADER_SIZE,
                "coroutine frame header ABI size mismatch");
 
-static RinCoroFrameHeader rin_coro_noop_frame = {
+static _Alignas(RIN_CXX_CORO_FRAME_ALIGNMENT)
+RinCoroFrameHeader rin_coro_noop_frame = {
     .magic = RIN_CXX_CORO_FRAME_MAGIC,
     .frame_size = RIN_CXX_CORO_FRAME_HEADER_SIZE,
     .promise_offset = RIN_CXX_CORO_FRAME_HEADER_SIZE,
