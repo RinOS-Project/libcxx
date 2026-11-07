@@ -207,7 +207,8 @@
 #endif
 #define __cpp_lib_mdspan                      202207L
 #define __cpp_lib_spanstream                  202106L
-#if defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L
+#if defined(RIN_LIBCXX_CXX23_DIALECT) && \
+    defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L
 #define __cpp_lib_generator                   202207L
 #endif
 #define __cpp_lib_is_scoped_enum              202011L
