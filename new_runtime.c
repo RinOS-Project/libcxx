@@ -42,10 +42,16 @@ static RinCoroFrameHeader* rin_coro_header(void* frame) {
                        header->frame_size ==
                            RIN_CXX_CORO_FRAME_HEADER_SIZE &&
                        header->promise_offset ==
-                           RIN_CXX_CORO_FRAME_HEADER_SIZE
+                           RIN_CXX_CORO_FRAME_HEADER_SIZE &&
+                       header->state == 0u &&
+                       header->resume_entry == 0u &&
+                       header->destroy_entry == 0u &&
+                       header->flags == RIN_CXX_CORO_FRAME_NOOP
             ? header : (void*)0;
     }
-    if (header->frame_size < RIN_CXX_CORO_FRAME_HEADER_SIZE + 1u ||
+    if (header->frame_size > SIZE_MAX ||
+        header->promise_offset > SIZE_MAX ||
+        header->frame_size < RIN_CXX_CORO_FRAME_HEADER_SIZE + 1u ||
         header->frame_size % RIN_CXX_CORO_FRAME_ALIGNMENT != 0u ||
         header->promise_offset <
             RIN_CXX_CORO_FRAME_HEADER_SIZE + sizeof(void*) ||
