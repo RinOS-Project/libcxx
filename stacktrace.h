@@ -18,7 +18,10 @@
 #include "memory.h"
 #include "string.h"
 
+#if defined(__RINOS__)
 #include <dlfcn.h>
+#define RIN_LIBCXX_STACKTRACE_HAS_DLADDR 1
+#endif
 
 #include "version.h"
 
@@ -97,10 +100,12 @@ public:
      * Keep the address fallback for stripped images and unavailable providers. */
     string description() const {
         if (native_ == 0) return string();
+#if defined(RIN_LIBCXX_STACKTRACE_HAS_DLADDR)
         Dl_info symbol_info = {};
         if (dladdr(reinterpret_cast<const void*>(native_), &symbol_info) != 0 &&
             symbol_info.dli_sname && symbol_info.dli_sname[0] != '\0')
             return string(symbol_info.dli_sname);
+#endif
 
         char buffer[2 + sizeof(native_handle_type) * 2 + 1];
         buffer[0] = '0';
@@ -119,6 +124,8 @@ public:
         return string(buffer);
     }
 };
+
+#undef RIN_LIBCXX_STACKTRACE_HAS_DLADDR
 
 /* C++23 requires stacktrace_entry to be hashable.  Hash only the opaque
  * native handle; symbolization is deliberately outside this bounded owner. */
