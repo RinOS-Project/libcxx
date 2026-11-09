@@ -22,20 +22,11 @@
 extern "C" {
 int rin_system_timezone_current(char*, size_t, size_t*)
     RIN_CHRONO_TZDB_WEAK;
-int rin_system_timezone_canonicalize(const char*, char*, size_t, size_t*)
-    RIN_CHRONO_TZDB_WEAK;
 int rin_system_timezone_tzdb_catalog(char*, size_t, size_t*)
     RIN_CHRONO_TZDB_WEAK;
+int rin_system_timezone_zone_snapshot(const char*, uint64_t, char*, size_t,
+                                      size_t*) RIN_CHRONO_TZDB_WEAK;
 int rin_system_timezone_reload_tzdb(void) RIN_CHRONO_TZDB_WEAK;
-int rin_system_timezone_offset_seconds(const char*, int64_t, int32_t*, int*)
-    RIN_CHRONO_TZDB_WEAK;
-int rin_system_timezone_name_at(const char*, int64_t, char*, size_t)
-    RIN_CHRONO_TZDB_WEAK;
-int rin_system_timezone_local_offsets_seconds(
-    const char*, int64_t, int32_t*, int*, size_t, size_t*)
-    RIN_CHRONO_TZDB_WEAK;
-int rin_system_timezone_transition(const char*, int64_t, int, int, int64_t*)
-    RIN_CHRONO_TZDB_WEAK;
 }
 
 namespace std {
@@ -103,84 +94,242 @@ inline seconds floor_seconds(Duration value) {
     return whole;
 }
 
-inline int query_offset(const char* zone, int64_t epoch_seconds,
-                        int32_t* offset, int* in_dst) {
-    if (!rin_system_timezone_offset_seconds || !offset || !in_dst ||
-        !rin_system_timezone_offset_seconds(zone, epoch_seconds, offset,
-                                            in_dst))
-        return 0;
-    if (*offset < -86400 || *offset > 86400 || (*in_dst != 0 && *in_dst != 1))
-        return 0;
-    return 1;
+inline bool parse_signed_integer(const char* data, size_t length,
+                                 int64_t* value) {
+    char buffer[32];
+    if (!data || !value || length == 0u || length >= sizeof(buffer))
+        return false;
+    for (size_t index = 0u; index < length; ++index)
+        buffer[index] = data[index];
+    buffer[length] = '\0';
+    char* end = nullptr;
+    long long parsed = std::strtoll(buffer, &end, 10);
+    if (!end || *end != '\0') return false;
+    *value = static_cast<int64_t>(parsed);
+    return true;
 }
 
-inline int query_transition(const char* zone, int64_t epoch_seconds,
-                            int direction, int include_given,
-                            int64_t* transition) {
-    if (!rin_system_timezone_transition || !transition) return -1;
-    return rin_system_timezone_transition(zone, epoch_seconds, direction,
-                                          include_given, transition);
+inline bool parse_unsigned_integer(const char* data, size_t length,
+                                   uint64_t* value) {
+    char buffer[32];
+    if (!data || !value || length == 0u || length >= sizeof(buffer))
+        return false;
+    for (size_t index = 0u; index < length; ++index)
+        buffer[index] = data[index];
+    buffer[length] = '\0';
+    char* end = nullptr;
+    unsigned long long parsed = std::strtoull(buffer, &end, 10);
+    if (!end || *end != '\0') return false;
+    *value = static_cast<uint64_t>(parsed);
+    return true;
 }
 
-inline bool standard_offset_near(const char* zone, int64_t epoch_seconds,
-                                 int32_t current_offset, int* is_dst,
-                                 int32_t* standard_offset) {
-    if (!is_dst || !standard_offset) return false;
-    int32_t ignored_offset = 0;
-    if (!query_offset(zone, epoch_seconds, &ignored_offset, is_dst)) return false;
-    if (!*is_dst) {
-        *standard_offset = current_offset;
-        return true;
-    }
-    for (int direction = 0; direction <= 1; ++direction) {
-        int64_t cursor = epoch_seconds;
-        for (unsigned int step = 0u; step < 64u; ++step) {
-            int64_t transition = 0;
-            const int found = query_transition(zone, cursor, direction, 0,
-                                               &transition);
-            if (found < 0) return false;
-            if (found == 0) break;
-            if (transition == INT64_MIN || transition == INT64_MAX)
-                break;
-            int32_t before_offset = 0;
-            int32_t after_offset = 0;
-            int before_dst = 0;
-            int after_dst = 0;
-            if (!query_offset(zone, transition - 1, &before_offset,
-                              &before_dst) ||
-                !query_offset(zone, transition, &after_offset, &after_dst))
-                return false;
-            if (!before_dst) {
-                *standard_offset = before_offset;
-                return true;
-            }
-            if (!after_dst) {
-                *standard_offset = after_offset;
-                return true;
-            }
-            cursor = direction == 0 ? transition - 1 : transition;
-        }
-    }
-    return false;
-}
-
-inline std::string abbreviation_at(const char* zone, int64_t epoch_seconds) {
-    char abbreviation[32] = {};
-    if (!rin_system_timezone_name_at ||
-        !rin_system_timezone_name_at(zone, epoch_seconds, abbreviation,
-                                     sizeof(abbreviation)) ||
-        abbreviation[0] == '\0')
-        failure("chrono time-zone abbreviation is unavailable");
-    return std::string(abbreviation);
+inline bool valid_abbreviation(std::string_view abbreviation) {
+    if (abbreviation.size() > 15u) return false;
+    for (unsigned char byte : abbreviation)
+        if (byte < 0x21u || byte > 0x7eu) return false;
+    return true;
 }
 
 } // namespace chrono_tzdb_detail
 
 class time_zone {
+    struct transition {
+        int64_t at_epoch_seconds;
+        int32_t offset_seconds;
+        bool is_dst;
+        std::string abbreviation;
+    };
+
+    static constexpr int64_t kSupportedStartSeconds = -4102444800LL;
+    static constexpr int64_t kSupportedEndSeconds = 7289654400LL;
+
     std::string name_;
+    int32_t initial_offset_seconds_ = 0;
+    bool initial_is_dst_ = false;
+    std::string initial_abbreviation_;
+    std::vector<transition> transitions_;
 
     explicit time_zone(std::string name) : name_(static_cast<std::string&&>(name)) {}
     friend struct tzdb;
+
+    bool load_snapshot(std::string_view expected_version,
+                       uint64_t expected_generation) {
+        using chrono_tzdb_detail::parse_signed_integer;
+        using chrono_tzdb_detail::parse_unsigned_integer;
+        using chrono_tzdb_detail::valid_abbreviation;
+        if (!rin_system_timezone_zone_snapshot || expected_generation == 0u ||
+            expected_generation == UINT64_MAX)
+            return false;
+
+        std::string wire(65536u, '\0');
+        size_t wire_length = 0u;
+        if (!rin_system_timezone_zone_snapshot(
+                name_.c_str(), expected_generation, wire.data(), wire.size(),
+                &wire_length) || wire_length >= wire.size())
+            return false;
+        wire.resize(wire_length);
+
+        bool saw_version = false;
+        bool saw_initial = false;
+        std::string candidate_initial_abbreviation;
+        int32_t candidate_initial_offset = 0;
+        bool candidate_initial_is_dst = false;
+        std::vector<transition> candidate_transitions;
+        int64_t previous_transition = INT64_MIN;
+        size_t cursor = 0u;
+        while (cursor < wire.size()) {
+            size_t line_end = wire.find('\n', cursor);
+            if (line_end == std::string::npos) line_end = wire.size();
+            std::string_view line(wire.data() + cursor, line_end - cursor);
+            if (line.size() < 2u || line[1] != '\t') return false;
+
+            if (line[0] == 'v') {
+                const size_t version_end = line.find('\t', 2u);
+                if (saw_version || version_end == std::string_view::npos ||
+                    line.find('\t', version_end + 1u) !=
+                        std::string_view::npos)
+                    return false;
+                uint64_t generation = 0u;
+                if (line.substr(2u, version_end - 2u) != expected_version ||
+                    !parse_unsigned_integer(
+                        line.data() + version_end + 1u,
+                        line.size() - version_end - 1u, &generation) ||
+                    generation != expected_generation)
+                    return false;
+                saw_version = true;
+            } else if (line[0] == 'i') {
+                const size_t offset_end = line.find('\t', 2u);
+                const size_t dst_end = offset_end == std::string_view::npos
+                    ? std::string_view::npos
+                    : line.find('\t', offset_end + 1u);
+                int64_t offset = 0;
+                if (!saw_version || saw_initial ||
+                    offset_end == std::string_view::npos ||
+                    dst_end == std::string_view::npos ||
+                    !parse_signed_integer(line.data() + 2u,
+                                          offset_end - 2u, &offset) ||
+                    offset < -86400 || offset > 86400 ||
+                    (line.substr(offset_end + 1u,
+                                 dst_end - offset_end - 1u) != "0" &&
+                     line.substr(offset_end + 1u,
+                                 dst_end - offset_end - 1u) != "1"))
+                    return false;
+                std::string_view abbreviation = line.substr(dst_end + 1u);
+                if (!valid_abbreviation(abbreviation)) return false;
+                candidate_initial_offset = static_cast<int32_t>(offset);
+                candidate_initial_is_dst =
+                    line[offset_end + 1u] == '1';
+                candidate_initial_abbreviation.assign(
+                    abbreviation.data(), abbreviation.size());
+                saw_initial = true;
+            } else if (line[0] == 't') {
+                const size_t at_end = line.find('\t', 2u);
+                const size_t offset_end = at_end == std::string_view::npos
+                    ? std::string_view::npos
+                    : line.find('\t', at_end + 1u);
+                const size_t dst_end = offset_end == std::string_view::npos
+                    ? std::string_view::npos
+                    : line.find('\t', offset_end + 1u);
+                int64_t at = 0;
+                int64_t offset = 0;
+                if (!saw_initial || at_end == std::string_view::npos ||
+                    offset_end == std::string_view::npos ||
+                    dst_end == std::string_view::npos ||
+                    !parse_signed_integer(line.data() + 2u, at_end - 2u,
+                                          &at) ||
+                    !parse_signed_integer(line.data() + at_end + 1u,
+                                          offset_end - at_end - 1u,
+                                          &offset) ||
+                    at < kSupportedStartSeconds ||
+                    at >= kSupportedEndSeconds ||
+                    at <= previous_transition || offset < -86400 ||
+                    offset > 86400 ||
+                    (line.substr(offset_end + 1u,
+                                 dst_end - offset_end - 1u) != "0" &&
+                     line.substr(offset_end + 1u,
+                                 dst_end - offset_end - 1u) != "1"))
+                    return false;
+                std::string_view abbreviation = line.substr(dst_end + 1u);
+                if (!valid_abbreviation(abbreviation)) return false;
+                transition value;
+                value.at_epoch_seconds = at;
+                value.offset_seconds = static_cast<int32_t>(offset);
+                value.is_dst = line[offset_end + 1u] == '1';
+                value.abbreviation.assign(abbreviation.data(),
+                                          abbreviation.size());
+                candidate_transitions.push_back(
+                    static_cast<transition&&>(value));
+                previous_transition = at;
+            } else {
+                return false;
+            }
+            cursor = line_end + (line_end < wire.size() ? 1u : 0u);
+        }
+        if (!saw_version || !saw_initial) return false;
+        initial_offset_seconds_ = candidate_initial_offset;
+        initial_is_dst_ = candidate_initial_is_dst;
+        initial_abbreviation_ =
+            static_cast<std::string&&>(candidate_initial_abbreviation);
+        transitions_ = static_cast<std::vector<transition>&&>(
+            candidate_transitions);
+        return true;
+    }
+
+    bool try_get_info(int64_t epoch_seconds, sys_info& result) const {
+        if (epoch_seconds < kSupportedStartSeconds ||
+            epoch_seconds >= kSupportedEndSeconds)
+            return false;
+        auto upper = std::upper_bound(
+            transitions_.begin(), transitions_.end(), epoch_seconds,
+            [](int64_t value, const transition& item) {
+                return value < item.at_epoch_seconds;
+            });
+        const transition* active = upper == transitions_.begin()
+            ? nullptr : &*(upper - 1);
+        const int32_t offset_seconds = active
+            ? active->offset_seconds : initial_offset_seconds_;
+        const bool is_dst = active ? active->is_dst : initial_is_dst_;
+        const std::string& abbreviation = active
+            ? active->abbreviation : initial_abbreviation_;
+        if (abbreviation.empty()) return false;
+
+        int32_t standard_offset = offset_seconds;
+        if (is_dst) {
+            bool found_standard = false;
+            size_t active_count = static_cast<size_t>(
+                upper - transitions_.begin());
+            while (active_count > 0u) {
+                const transition& candidate =
+                    transitions_[--active_count];
+                if (!candidate.is_dst) {
+                    standard_offset = candidate.offset_seconds;
+                    found_standard = true;
+                    break;
+                }
+            }
+            for (auto candidate = upper;
+                 !found_standard && candidate != transitions_.end();
+                 ++candidate) {
+                if (!candidate->is_dst) {
+                    standard_offset = candidate->offset_seconds;
+                    found_standard = true;
+                }
+            }
+            if (!found_standard) return false;
+        }
+
+        const int64_t begin_seconds = active
+            ? active->at_epoch_seconds : kSupportedStartSeconds;
+        const int64_t end_seconds = upper != transitions_.end()
+            ? upper->at_epoch_seconds : kSupportedEndSeconds;
+        result.begin = sys_seconds(seconds(begin_seconds));
+        result.end = sys_seconds(seconds(end_seconds));
+        result.offset = seconds(offset_seconds);
+        result.save = minutes((offset_seconds - standard_offset) / 60);
+        result.abbrev = abbreviation;
+        return true;
+    }
 
 public:
     time_zone(time_zone&&) = default;
@@ -193,136 +342,96 @@ public:
     template<class Duration>
     sys_info get_info(const sys_time<Duration>& value) const {
         using chrono_tzdb_detail::failure;
-        using chrono_tzdb_detail::query_offset;
-        using chrono_tzdb_detail::query_transition;
         const seconds epoch = chrono_tzdb_detail::floor_seconds(
             value.time_since_epoch());
-        const int64_t epoch_seconds = static_cast<int64_t>(epoch.count());
-        int32_t offset_seconds = 0;
-        int in_dst = 0;
-        if (!query_offset(name_.c_str(), epoch_seconds, &offset_seconds,
-                          &in_dst))
-            failure("chrono time-zone instant is outside the available database");
-
-        int32_t standard_seconds = offset_seconds;
-        int dst_state = in_dst;
-        if (!chrono_tzdb_detail::standard_offset_near(
-                name_.c_str(), epoch_seconds, offset_seconds, &dst_state,
-                &standard_seconds))
-            failure("chrono time-zone standard offset is unavailable");
-
         sys_info result;
-        int64_t boundary = 0;
-        int transition = query_transition(name_.c_str(), epoch_seconds, 0, 1,
-                                          &boundary);
-        if (transition < 0)
-            failure("chrono time-zone previous transition query failed");
-        result.begin = transition == 1
-            ? sys_seconds(seconds(boundary)) : sys_seconds::min();
-        transition = query_transition(name_.c_str(), epoch_seconds, 1, 0,
-                                      &boundary);
-        if (transition < 0)
-            failure("chrono time-zone next transition query failed");
-        result.end = transition == 1
-            ? sys_seconds(seconds(boundary)) : sys_seconds::max();
-        result.offset = seconds(offset_seconds);
-        result.save = minutes((offset_seconds - standard_seconds) / 60);
-        result.abbrev = chrono_tzdb_detail::abbreviation_at(
-            name_.c_str(), epoch_seconds);
+        if (!try_get_info(static_cast<int64_t>(epoch.count()), result))
+            failure("chrono time-zone snapshot has no mapping for this instant");
         return result;
     }
 
     template<class Duration>
     local_info get_info(const local_time<Duration>& value) const {
         using chrono_tzdb_detail::failure;
-        using chrono_tzdb_detail::query_offset;
-        using chrono_tzdb_detail::query_transition;
+        using common_duration = common_type_t<Duration, seconds>;
+        const common_duration local_epoch = common_duration(
+            value.time_since_epoch());
         const seconds local_seconds_value =
-            chrono_tzdb_detail::floor_seconds(value.time_since_epoch());
+            chrono_tzdb_detail::floor_seconds(local_epoch);
         const int64_t local_epoch_seconds =
             static_cast<int64_t>(local_seconds_value.count());
-        int32_t offsets[2] = {};
-        int dst_values[2] = {};
-        size_t count = 0u;
-        if (!rin_system_timezone_local_offsets_seconds ||
-            !rin_system_timezone_local_offsets_seconds(
-                name_.c_str(), local_epoch_seconds, offsets, dst_values, 2u,
-                &count) || count > 2u)
-            failure("chrono local-time query failed");
-        for (size_t index = 0u; index < count; ++index) {
-            if (offsets[index] < -86400 || offsets[index] > 86400 ||
-                (dst_values[index] != 0 && dst_values[index] != 1))
-                failure("chrono local-time provider returned invalid data");
+        local_info result;
+        std::vector<int32_t> candidate_offsets;
+        candidate_offsets.push_back(initial_offset_seconds_);
+        for (const transition& item : transitions_) {
+            if (std::find(candidate_offsets.begin(), candidate_offsets.end(),
+                          item.offset_seconds) == candidate_offsets.end())
+                candidate_offsets.push_back(item.offset_seconds);
         }
 
-        local_info result;
-        using common_duration = common_type_t<Duration, seconds>;
-        if (count == 1u) {
-            const common_duration local_epoch = common_duration(
-                value.time_since_epoch());
-            result.first = get_info(sys_time<common_duration>(
-                local_epoch - seconds(offsets[0])));
+        sys_time<common_duration> matches[2];
+        sys_info match_info[2];
+        size_t match_count = 0u;
+        for (int32_t offset : candidate_offsets) {
+            sys_time<common_duration> candidate(
+                local_epoch - seconds(offset));
+            const seconds candidate_seconds =
+                chrono_tzdb_detail::floor_seconds(
+                    candidate.time_since_epoch());
+            sys_info candidate_info;
+            if (!try_get_info(
+                    static_cast<int64_t>(candidate_seconds.count()),
+                    candidate_info) ||
+                candidate_info.offset != seconds(offset))
+                continue;
+            if (match_count >= 2u)
+                failure("chrono local time has more than two mappings");
+            matches[match_count] = candidate;
+            match_info[match_count] = static_cast<sys_info&&>(candidate_info);
+            ++match_count;
+        }
+        if (match_count == 1u) {
+            result.first = static_cast<sys_info&&>(match_info[0]);
             result.result = local_info::unique;
             return result;
         }
-        if (count == 2u) {
-            const common_duration local_epoch = common_duration(
-                value.time_since_epoch());
-            sys_time<common_duration> first_sys(
-                local_epoch - seconds(offsets[0]));
-            sys_time<common_duration> second_sys(
-                local_epoch - seconds(offsets[1]));
-            if (second_sys < first_sys) {
-                const sys_time<common_duration> temporary = first_sys;
-                first_sys = second_sys;
-                second_sys = temporary;
+        if (match_count == 2u) {
+            if (matches[1] < matches[0]) {
+                const sys_time<common_duration> temporary_time = matches[0];
+                matches[0] = matches[1];
+                matches[1] = temporary_time;
+                sys_info temporary_info = static_cast<sys_info&&>(match_info[0]);
+                match_info[0] = static_cast<sys_info&&>(match_info[1]);
+                match_info[1] = static_cast<sys_info&&>(temporary_info);
             }
-            result.first = get_info(first_sys);
-            result.second = get_info(second_sys);
+            result.first = static_cast<sys_info&&>(match_info[0]);
+            result.second = static_cast<sys_info&&>(match_info[1]);
             result.result = local_info::ambiguous;
             return result;
         }
 
-        /* A gap has no matching offset. Find the exact forward transition
+        /* A gap has no matching offset.  Find the exact forward transition
          * whose skipped local interval contains the requested wall time. */
-        for (int direction = 0; direction <= 1; ++direction) {
-            int64_t cursor = local_epoch_seconds;
-            if (direction == 1) {
-                if (cursor > INT64_MAX - 86400) continue;
-                cursor += 86400;
-            } else {
-                if (cursor < INT64_MIN + 86400) continue;
-                cursor -= 86400;
+        int32_t before_offset = initial_offset_seconds_;
+        for (const transition& item : transitions_) {
+            const int64_t before_local =
+                item.at_epoch_seconds + before_offset;
+            const int64_t after_local =
+                item.at_epoch_seconds + item.offset_seconds;
+            if (after_local > before_local &&
+                local_epoch_seconds >= before_local &&
+                local_epoch_seconds < after_local) {
+                sys_info before_info;
+                sys_info after_info;
+                if (!try_get_info(item.at_epoch_seconds - 1, before_info) ||
+                    !try_get_info(item.at_epoch_seconds, after_info))
+                    failure("chrono time-zone gap boundary is unavailable");
+                result.first = static_cast<sys_info&&>(before_info);
+                result.second = static_cast<sys_info&&>(after_info);
+                result.result = local_info::nonexistent;
+                return result;
             }
-            for (unsigned int step = 0u; step < 16u; ++step) {
-                int64_t transition = 0;
-                const int found = query_transition(name_.c_str(), cursor,
-                                                   direction, 0, &transition);
-                if (found < 0)
-                    failure("chrono local-time transition query failed");
-                if (found == 0) break;
-                if (transition == INT64_MIN || transition == INT64_MAX) break;
-                int32_t before_offset = 0;
-                int32_t after_offset = 0;
-                int before_dst = 0;
-                int after_dst = 0;
-                if (!query_offset(name_.c_str(), transition - 1,
-                                  &before_offset, &before_dst) ||
-                    !query_offset(name_.c_str(), transition,
-                                  &after_offset, &after_dst))
-                    failure("chrono local-time transition offsets are unavailable");
-                const int64_t before_local = transition + before_offset;
-                const int64_t after_local = transition + after_offset;
-                if (after_local > before_local &&
-                    local_epoch_seconds >= before_local &&
-                    local_epoch_seconds < after_local) {
-                    result.first = get_info(sys_seconds(seconds(transition - 1)));
-                    result.second = get_info(sys_seconds(seconds(transition)));
-                    result.result = local_info::nonexistent;
-                    return result;
-                }
-                cursor = direction == 0 ? transition - 1 : transition;
-            }
+            before_offset = item.offset_seconds;
         }
         failure("chrono local time has no database mapping");
     }
@@ -442,6 +551,7 @@ inline bool operator<(const sys_time<Duration>& left,
 
 struct tzdb {
     std::string version;
+    uint64_t generation = 0u;
     std::vector<time_zone> zones;
     std::vector<time_zone_link> links;
     std::vector<leap_second> leap_seconds;
@@ -454,6 +564,7 @@ struct tzdb {
 
     static tzdb load_from_system() {
         using chrono_tzdb_detail::failure;
+        using chrono_tzdb_detail::parse_unsigned_integer;
         if (!rin_system_timezone_tzdb_catalog)
             failure("chrono time-zone database provider is unavailable");
         std::string wire(1024u * 1024u, '\0');
@@ -476,9 +587,26 @@ struct tzdb {
             if (line_size < 3u || line[1] != '\t')
                 failure("chrono time-zone snapshot has an invalid record");
             if (line[0] == 'v') {
-                if (saw_version || line_size < 7u)
+                const char* version_start = line + 2u;
+                const char* generation_start = static_cast<const char*>(
+                    memchr(version_start, '\t', line_size - 2u));
+                uint64_t generation = 0u;
+                if (saw_version || !generation_start ||
+                    generation_start == version_start ||
+                    memchr(generation_start + 1u, '\t',
+                           line_size - static_cast<size_t>(
+                               generation_start + 1u - line)) != nullptr ||
+                    !parse_unsigned_integer(
+                        generation_start + 1u,
+                        line_size - static_cast<size_t>(
+                            generation_start + 1u - line),
+                        &generation) ||
+                    generation == 0u || generation == UINT64_MAX)
                     failure("chrono time-zone snapshot has an invalid version");
-                result.version.assign(line + 2u, line_size - 2u);
+                result.version.assign(
+                    version_start,
+                    static_cast<size_t>(generation_start - version_start));
+                result.generation = generation;
                 saw_version = true;
             } else if (line[0] == 'z') {
                 const char* name_start = line + 2u;
@@ -559,6 +687,13 @@ struct tzdb {
             }
             if (!target_found)
                 failure("chrono time-zone alias target is missing");
+        }
+        /* Copy every zone's transition data into the tzdb generation.  The
+         * resulting time_zone objects remain valid after rinicud reloads or
+         * discards its active catalog. */
+        for (auto& zone : result.zones) {
+            if (!zone.load_snapshot(result.version, result.generation))
+                failure("chrono time-zone generation snapshot is unavailable");
         }
         return result;
     }
@@ -652,7 +787,10 @@ inline const tzdb& reload_tzdb() {
 }
 
 inline std::string remote_version() {
-    return tzdb::load_from_system().version;
+    /* RinOS currently loads packaged TZDB releases and has no remote TZDB
+     * download provider.  The standard API uses an empty string when no
+     * remote release is available; the local tzdb version is not a substitute. */
+    return std::string();
 }
 
 struct leap_second_info {
