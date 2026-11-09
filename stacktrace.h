@@ -18,6 +18,8 @@
 #include "memory.h"
 #include "string.h"
 
+#include <dlfcn.h>
+
 #include "version.h"
 
 #if defined(RIN_LIBCXX_CXX23_DIALECT)
@@ -80,7 +82,9 @@ public:
         return strong_ordering::equal;
     }
 
-    /* Symbol lookup is intentionally not synthesized from an address. */
+    /* A source path is unavailable unless the runtime can resolve debug-line
+     * metadata.  The loaded image path returned by dladdr is not a source
+     * filename, so do not substitute it here. */
     string source_file() const {
         return string();
     }
@@ -89,11 +93,14 @@ public:
         return 0;
     }
 
-    /* Return a stable, allocation-owning hexadecimal diagnostic even when
-     * symbol services are absent.  Empty entries have the standard empty
-     * description rather than exposing a fabricated address. */
+    /* Prefer a name from the loader's generation-checked image/export lookup.
+     * Keep the address fallback for stripped images and unavailable providers. */
     string description() const {
         if (native_ == 0) return string();
+        Dl_info symbol_info = {};
+        if (dladdr(reinterpret_cast<const void*>(native_), &symbol_info) != 0 &&
+            symbol_info.dli_sname && symbol_info.dli_sname[0] != '\0')
+            return string(symbol_info.dli_sname);
 
         char buffer[2 + sizeof(native_handle_type) * 2 + 1];
         buffer[0] = '0';
