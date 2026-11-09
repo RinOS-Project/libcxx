@@ -381,13 +381,11 @@ inline long double __nextafter(long double from, long double to)
      * GCC and Clang lower this builtin to the active ABI's nextafterl. */
     return __builtin_nextafterl(from, to);
 #elif defined(RIN_CXX_NEXTAFTER_FORCE_UNKNOWN_FALLBACK)
-    /* Test-only seam for the bounded comparison and NaN propagation path.
-     * Production code without an exact representation or compiler builtin
-     * must never report a narrowed approximation as an adjacent long double. */
+    /* Test the bounded comparison and NaN paths without allowing an unknown
+     * representation to masquerade as binary64. */
     if (from == to) return to;
     if (from != from || to != to) return from + to;
-    return static_cast<long double>(
-        __nextafter(static_cast<double>(from), static_cast<double>(to)));
+    rin_panic("nextafterl is unavailable for this long double ABI");
 #else
     (void)from;
     (void)to;
