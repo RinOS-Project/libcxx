@@ -69,7 +69,9 @@ namespace std {
     /* Wide character conversion */
     using ::wcstod;
     using ::wcstof;
+#if !defined(__RINOS__) || defined(RINOS_ABI_HAS_LONG_DOUBLE)
     using ::wcstold;
+#endif
     using ::wcstol;
     using ::wcstoll;
     using ::wcstoul;
