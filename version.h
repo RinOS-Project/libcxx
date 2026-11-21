@@ -241,8 +241,8 @@
 
 /* P2546R5 is available for RinOS freestanding user programs with the
  * matching C++26 header and ptrace-backed debugger query. */
-#if defined(__cplusplus) && `\
-    (__cplusplus > 202302L || defined(RIN_ENABLE_CXX26_DEBUGGING)) && `\
+#if defined(__cplusplus) && \
+    (__cplusplus > 202302L || defined(RIN_ENABLE_CXX26_DEBUGGING)) && \
     defined(RIN_FREESTANDING) && defined(RIN_USERSPACE)
 #define __cpp_lib_debugging 202403L
 #endif

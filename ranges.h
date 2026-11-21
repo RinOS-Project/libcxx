@@ -3367,6 +3367,14 @@ concept concatable = concat_indirectly_readable<Rs...>;
 template<bool Const, typename R>
 using concat_maybe_const_t = conditional_t<Const, const R, R>;
 
+using std::swap;
+
+template<typename T, typename U>
+constexpr void concat_swap(T&& left, U&& right)
+    noexcept(noexcept(swap(std::forward<T>(left), std::forward<U>(right)))) {
+    swap(std::forward<T>(left), std::forward<U>(right));
+}
+
 template<bool Const, typename... Views>
 concept concat_all_forward =
     (forward_range<concat_maybe_const_t<Const, Views>> && ...);
@@ -3406,15 +3414,11 @@ concept concat_simple_view = view<R> && range<const R> &&
     same_as<iterator_t<R>, iterator_t<const R>> &&
     same_as<sentinel_t<R>, sentinel_t<const R>>;
 
-template<bool Const, typename First, typename... Rest>
+template<bool Const, typename... Views>
 concept concat_sized_sentinel =
-    sized_sentinel_for<
-        sentinel_t<concat_maybe_const_t<Const, First>>,
-        iterator_t<concat_maybe_const_t<Const, First>>> &&
     (sized_sentinel_for<
-        sentinel_t<concat_maybe_const_t<Const, Rest>>,
-        iterator_t<concat_maybe_const_t<Const, Rest>>> && ...) &&
-    (sized_range<concat_maybe_const_t<Const, Rest>> && ...);
+        sentinel_t<concat_maybe_const_t<Const, Views>>,
+        iterator_t<concat_maybe_const_t<Const, Views>>> && ...);
 
 template<bool Const, typename... Views>
 struct concat_legacy_category {};
@@ -3852,7 +3856,7 @@ class concat_view : public view_interface<concat_view<Views...>> {
 
         friend constexpr void iter_swap(const iterator& left,
                                         const iterator& right)
-            noexcept(noexcept(ranges::swap(*left, *right)) &&
+            noexcept(noexcept(detail::concat_swap(*left, *right)) &&
                      (noexcept(ranges::iter_swap(declval<const iterator_t<
                          detail::concat_maybe_const_t<Const, Views>>&>(),
                          declval<const iterator_t<
@@ -3865,7 +3869,7 @@ class concat_view : public view_interface<concat_view<Views...>> {
                                       decltype(right_base)>::value) {
                     ranges::iter_swap(left_base, right_base);
                 } else {
-                    ranges::swap(*left, *right);
+                    detail::concat_swap(*left, *right);
                 }
             }, left.current_, right.current_);
         }
@@ -11160,6 +11164,7 @@ constexpr auto operator|(R&& range, chunk_by_adaptor<Pred> adaptor) {
 
 } /* namespace views */
 
+#if __cplusplus > 202002L
 template<typename... Rs>
 zip_view(Rs&&...) -> zip_view<views::all_t<Rs>...>;
 
@@ -11169,6 +11174,7 @@ cartesian_product_view(First&&, Vs&&...)
 
 template<typename R>
 enumerate_view(R&&) -> enumerate_view<views::all_t<R>>;
+#endif
 
 #if __cplusplus > 202302L || defined(RIN_ENABLE_CXX26_RANGES_AS_INPUT)
 template<typename R>
