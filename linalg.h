@@ -36,6 +36,7 @@
 
 #if defined(RIN_LIBCXX_CXX23_DIALECT)
 
+#include "array.h"
 #include "cmath.h"
 #include "execution.h"
 #include "mdspan.h"
@@ -1060,9 +1061,7 @@ constexpr auto conjugated(mdspan<ElementType, Extents, Layout, Accessor> a) {
 
 /* Rank-2 transposed view.  layout_left and layout_right swap; layout_blas_packed
  * takes the opposite triangle and storage order; layout_transpose<L> unwraps to L.
- * Other layouts, including layout_stride, are wrapped in layout_transpose.  The
- * layout_stride case therefore uses the wrapper type, not a swapped-stride
- * layout_stride, which is a known deviation from [linalg]. */
+ * Other layouts are wrapped in layout_transpose.  */
 template<class ElementType, class Extents, class Layout, class Accessor>
 constexpr auto transposed(mdspan<ElementType, Extents, Layout, Accessor> a) {
     static_assert(Extents::rank() == 2, "transposed requires a rank-2 mdspan");
@@ -1082,6 +1081,15 @@ constexpr auto transposed(mdspan<ElementType, Extents, Layout, Accessor> a) {
         using OL = layout_blas_packed<OppTri, OppOrder>;
         return mdspan<ElementType, TE, OL, Accessor>(a.data_handle(), typename OL::template mapping<TE>(te),
                                                      a.accessor());
+    } else if constexpr (is_same_v<Layout, layout_stride>) {
+        /* [linalg.transposed]: swap the strides of a layout_stride view. The
+         * strides array is the RinOS array type, which layout_stride's mapping
+         * constructor accepts. */
+        using M = layout_stride::mapping<TE>;
+        array<size_t, 2> strides{static_cast<size_t>(a.mapping().stride(1)),
+                                 static_cast<size_t>(a.mapping().stride(0))};
+        return mdspan<ElementType, TE, layout_stride, Accessor>(
+            a.data_handle(), M(te, strides), a.accessor());
     } else if constexpr (detail::linalg_is_layout_transpose<Layout>::value) {
         using Inner = typename detail::linalg_layout_transpose_inner<Layout>::type;
         return mdspan<ElementType, TE, Inner, Accessor>(a.data_handle(), a.mapping().nested_mapping(),

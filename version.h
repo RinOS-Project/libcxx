@@ -206,6 +206,9 @@
 #endif
 #endif
 #define __cpp_lib_mdspan                      202207L
+#if defined(__cplusplus) && __cplusplus > 202302L
+#define __cpp_lib_linalg 202511L
+#endif
 #define __cpp_lib_spanstream                  202106L
 #if defined(RIN_LIBCXX_CXX23_DIALECT) && \
     defined(__cpp_impl_coroutine) && __cpp_impl_coroutine >= 201902L
