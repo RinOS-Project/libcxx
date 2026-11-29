@@ -16,9 +16,13 @@
  *     hermitian_matrix_product, triangular_matrix_product
  *   - layout_blas_packed
  *
- * Not yet implemented: execution-policy overloads, scaled/conjugated/transposed
- * accessors, layout_transpose, the rank-k updates, and the matrix-right-hand-side
- * triangular solves.
+ *   - accessors and views: scaled, conjugated, transposed, conjugate_transposed,
+ *     layout_transpose (transposed layout_stride is wrapped, not swapped; see
+ *     the note on transposed())
+ *
+ * Not yet implemented: execution-policy overloads, the rank-k and rank-2k
+ * updates, matrix-right-hand-side triangular solves, and the left/right
+ * in-place triangular products.
  *
  * Preconditions are enforced by trapping on extent mismatch.
  */
@@ -851,6 +855,244 @@ template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
          detail::linalg_triangle Triangle, detail::linalg_matrix_view OutMat>
 constexpr void hermitian_matrix_product(InMat1 A, InMat2 B, Triangle t, OutMat C) {
     hermitian_matrix_product(A, t, B, C);
+}
+
+/* ------------------------------------------------------------------ */
+/* Accessors, layouts and transposed views                             */
+/* ------------------------------------------------------------------ */
+
+template<class Layout>
+class layout_transpose;
+
+template<class NestedAccessor>
+class conjugated_accessor;
+
+namespace detail {
+
+/* Rank-2 extents with the two extents exchanged.  Dynamic values are passed in
+ * order of appearance in the new extents. */
+template<class E>
+struct linalg_transposed_extents;
+
+template<class I, size_t A, size_t B>
+struct linalg_transposed_extents<extents<I, A, B>> {
+    using type = extents<I, B, A>;
+    static constexpr type make(const extents<I, A, B>& e) noexcept {
+        constexpr size_t dynamic_count = (A == dynamic_extent ? 1u : 0u) + (B == dynamic_extent ? 1u : 0u);
+        if constexpr (dynamic_count == 0) {
+            return type();
+        } else if constexpr (dynamic_count == 1) {
+            if constexpr (B == dynamic_extent) return type(static_cast<I>(e.extent(1)));
+            else return type(static_cast<I>(e.extent(0)));
+        } else {
+            return type(static_cast<I>(e.extent(1)), static_cast<I>(e.extent(0)));
+        }
+    }
+};
+
+template<class T>
+struct linalg_is_blas_packed : false_type {};
+
+template<class Triangle, class StorageOrder>
+struct linalg_is_blas_packed<layout_blas_packed<Triangle, StorageOrder>> : true_type {};
+
+template<class T>
+struct linalg_is_layout_transpose : false_type {};
+
+template<class L>
+struct linalg_is_layout_transpose<layout_transpose<L>> : true_type {};
+
+template<class T>
+struct linalg_layout_transpose_inner;
+
+template<class L>
+struct linalg_layout_transpose_inner<layout_transpose<L>> {
+    using type = L;
+};
+
+template<class T>
+struct linalg_is_conjugated_accessor : false_type {};
+
+template<class N>
+struct linalg_is_conjugated_accessor<conjugated_accessor<N>> : true_type {};
+
+} /* namespace detail */
+
+/* Layout whose elements are read with the two indices exchanged. */
+template<class Layout>
+class layout_transpose {
+public:
+    template<class Extents>
+    class mapping {
+    public:
+        using extents_type = Extents;
+        using index_type = typename Extents::index_type;
+        using size_type = typename Extents::size_type;
+        using rank_type = size_t;
+        using layout_type = layout_transpose;
+        using nested_mapping_type =
+            typename Layout::template mapping<typename detail::linalg_transposed_extents<Extents>::type>;
+
+        constexpr mapping() noexcept = default;
+
+        constexpr mapping(const nested_mapping_type& nested) noexcept : nested_(nested) {}
+
+        constexpr const nested_mapping_type& nested_mapping() const noexcept { return nested_; }
+
+        constexpr extents_type extents() const noexcept {
+            return detail::linalg_transposed_extents<typename nested_mapping_type::extents_type>::make(
+                nested_.extents());
+        }
+
+        constexpr index_type required_span_size() const noexcept {
+            return static_cast<index_type>(nested_.required_span_size());
+        }
+
+        template<class Index0, class Index1>
+        constexpr index_type operator()(Index0 i0, Index1 i1) const noexcept {
+            return static_cast<index_type>(nested_(i1, i0));
+        }
+
+        static constexpr bool is_always_unique() noexcept { return nested_mapping_type::is_always_unique(); }
+        static constexpr bool is_always_exhaustive() noexcept { return nested_mapping_type::is_always_exhaustive(); }
+        static constexpr bool is_always_strided() noexcept { return nested_mapping_type::is_always_strided(); }
+        constexpr bool is_unique() const noexcept { return nested_.is_unique(); }
+        constexpr bool is_exhaustive() const noexcept { return nested_.is_exhaustive(); }
+        constexpr bool is_strided() const noexcept { return nested_.is_strided(); }
+        constexpr index_type stride(rank_type r) const noexcept {
+            return static_cast<index_type>(nested_.stride(r == 0 ? 1 : 0));
+        }
+
+        template<class OtherExtents>
+        friend constexpr bool operator==(const mapping& lhs,
+                                         const typename layout_transpose::template mapping<OtherExtents>& rhs) noexcept {
+            return lhs.nested_mapping() == rhs.nested_mapping();
+        }
+
+    private:
+        nested_mapping_type nested_{};
+    };
+};
+
+/* Scales each element read from the nested accessor (read-only view). */
+template<class ScalingFactor, class NestedAccessor>
+class scaled_accessor {
+public:
+    using offset_policy = scaled_accessor<ScalingFactor, typename NestedAccessor::offset_policy>;
+    using element_type = const decltype(declval<ScalingFactor>() *
+                                        declval<typename NestedAccessor::element_type>());
+    using reference = element_type;
+    using data_handle_type = typename NestedAccessor::data_handle_type;
+
+    constexpr scaled_accessor() noexcept = default;
+
+    constexpr scaled_accessor(ScalingFactor scale, NestedAccessor nested) noexcept
+        : scale_(scale), nested_(nested) {}
+
+    constexpr reference access(data_handle_type p, size_t i) const noexcept {
+        return static_cast<reference>(scale_ * nested_.access(p, i));
+    }
+
+    constexpr typename offset_policy::data_handle_type offset(data_handle_type p, size_t i) const noexcept {
+        return nested_.offset(p, i);
+    }
+
+    constexpr const NestedAccessor& nested_accessor() const noexcept { return nested_; }
+    constexpr ScalingFactor scaling_factor() const noexcept { return scale_; }
+
+private:
+    ScalingFactor scale_{};
+    NestedAccessor nested_{};
+};
+
+/* Conjugates each element read from the nested accessor (read-only view). */
+template<class NestedAccessor>
+class conjugated_accessor {
+public:
+    using nested_accessor_type = NestedAccessor;
+    using offset_policy = conjugated_accessor<typename NestedAccessor::offset_policy>;
+    using element_type = typename NestedAccessor::element_type;
+    using reference = element_type;
+    using data_handle_type = typename NestedAccessor::data_handle_type;
+
+    constexpr conjugated_accessor() noexcept = default;
+
+    constexpr explicit conjugated_accessor(NestedAccessor nested) noexcept : nested_(nested) {}
+
+    constexpr reference access(data_handle_type p, size_t i) const noexcept {
+        return detail::linalg_conj(static_cast<element_type>(nested_.access(p, i)));
+    }
+
+    constexpr typename offset_policy::data_handle_type offset(data_handle_type p, size_t i) const noexcept {
+        return nested_.offset(p, i);
+    }
+
+    constexpr const NestedAccessor& nested_accessor() const noexcept { return nested_; }
+
+private:
+    NestedAccessor nested_{};
+};
+
+template<class ScalingFactor, class ElementType, class Extents, class Layout, class Accessor>
+constexpr auto scaled(ScalingFactor alpha, mdspan<ElementType, Extents, Layout, Accessor> x) {
+    using SA = scaled_accessor<ScalingFactor, Accessor>;
+    return mdspan<typename SA::element_type, Extents, Layout, SA>(x.data_handle(), x.mapping(),
+                                                                 SA(alpha, x.accessor()));
+}
+
+/* Conjugation is the identity for real element types, so the view is returned
+ * unchanged; a conjugated view is unwrapped rather than wrapped twice. */
+template<class ElementType, class Extents, class Layout, class Accessor>
+constexpr auto conjugated(mdspan<ElementType, Extents, Layout, Accessor> a) {
+    if constexpr (detail::linalg_is_conjugated_accessor<Accessor>::value) {
+        using N = typename Accessor::nested_accessor_type;
+        return mdspan<ElementType, Extents, Layout, N>(a.data_handle(), a.mapping(), a.accessor().nested_accessor());
+    } else if constexpr (is_arithmetic_v<ElementType>) {
+        return a;
+    } else {
+        using CA = conjugated_accessor<Accessor>;
+        return mdspan<ElementType, Extents, Layout, CA>(a.data_handle(), a.mapping(), CA(a.accessor()));
+    }
+}
+
+/* Rank-2 transposed view.  layout_left and layout_right swap; layout_blas_packed
+ * takes the opposite triangle and storage order; layout_transpose<L> unwraps to L.
+ * Other layouts, including layout_stride, are wrapped in layout_transpose.  The
+ * layout_stride case therefore uses the wrapper type, not a swapped-stride
+ * layout_stride, which is a known deviation from [linalg]. */
+template<class ElementType, class Extents, class Layout, class Accessor>
+constexpr auto transposed(mdspan<ElementType, Extents, Layout, Accessor> a) {
+    static_assert(Extents::rank() == 2, "transposed requires a rank-2 mdspan");
+    using TE = typename detail::linalg_transposed_extents<Extents>::type;
+    const TE te = detail::linalg_transposed_extents<Extents>::make(a.extents());
+    if constexpr (is_same_v<Layout, layout_left>) {
+        return mdspan<ElementType, TE, layout_right, Accessor>(
+            a.data_handle(), layout_right::mapping<TE>(te), a.accessor());
+    } else if constexpr (is_same_v<Layout, layout_right>) {
+        return mdspan<ElementType, TE, layout_left, Accessor>(
+            a.data_handle(), layout_left::mapping<TE>(te), a.accessor());
+    } else if constexpr (detail::linalg_is_blas_packed<Layout>::value) {
+        using OppTri = conditional_t<is_same_v<typename Layout::triangle_type, upper_triangle_t>,
+                                     lower_triangle_t, upper_triangle_t>;
+        using OppOrder = conditional_t<is_same_v<typename Layout::storage_order_type, column_major_t>,
+                                       row_major_t, column_major_t>;
+        using OL = layout_blas_packed<OppTri, OppOrder>;
+        return mdspan<ElementType, TE, OL, Accessor>(a.data_handle(), typename OL::template mapping<TE>(te),
+                                                     a.accessor());
+    } else if constexpr (detail::linalg_is_layout_transpose<Layout>::value) {
+        using Inner = typename detail::linalg_layout_transpose_inner<Layout>::type;
+        return mdspan<ElementType, TE, Inner, Accessor>(a.data_handle(), a.mapping().nested_mapping(),
+                                                        a.accessor());
+    } else {
+        using LT = layout_transpose<Layout>;
+        return mdspan<ElementType, TE, LT, Accessor>(a.data_handle(), typename LT::template mapping<TE>(a.mapping()),
+                                                     a.accessor());
+    }
+}
+
+template<class ElementType, class Extents, class Layout, class Accessor>
+constexpr auto conjugate_transposed(mdspan<ElementType, Extents, Layout, Accessor> a) {
+    return conjugated(transposed(a));
 }
 
 } /* namespace linalg */
