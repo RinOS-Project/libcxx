@@ -15,8 +15,8 @@
  *
  * The ABI is a fixed lane count scalar fallback.  The native width is 16 bytes
  * of lanes, so vec<T> has 16 / sizeof(T) lanes.  The synopsis has no `where`
- * or simd_abi namespace, so neither is provided.  No feature-test macro is
- * defined: the value was not verified against the standard text.
+ * or simd_abi namespace, so neither is provided. The feature-test macro remains
+ * hidden until the full required API surface is implemented.
  */
 
 #ifndef RINCXX_SIMD_H
