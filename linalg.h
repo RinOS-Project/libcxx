@@ -20,8 +20,10 @@
  *     layout_transpose (transposed layout_stride is wrapped, not swapped; see
  *     the note on transposed())
  *
- * Not yet implemented: execution-policy overloads and the rank-k and rank-2k
- * updates (the spec text for the rank-k section was not retrievable).
+ * Execution-policy overloads forward to the sequential algorithms.
+ *
+ * Not yet implemented: the rank-k and rank-2k updates (the spec text for that
+ * section was not retrievable).
  *
  * Preconditions are enforced by trapping on extent mismatch.
  */
@@ -35,6 +37,7 @@
 #if defined(RIN_LIBCXX_CXX23_DIALECT)
 
 #include "cmath.h"
+#include "execution.h"
 #include "mdspan.h"
 #include "type_traits.h"
 #include "utility.h"
@@ -1269,6 +1272,163 @@ constexpr void triangular_matrix_right_product(InMat A, Triangle, Diagonal, InOu
             C(r, j) = sum;
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Execution-policy overloads                                          */
+/* ------------------------------------------------------------------ */
+
+/* Each overload takes a leading execution policy and runs the sequential
+ * algorithm, which is a conforming implementation.  They participate only when
+ * the policy is one of the standard execution policies. */
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) scale(ExecutionPolicy&&, Args&&... args) {
+    return scale(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) copy(ExecutionPolicy&&, Args&&... args) {
+    return copy(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) add(ExecutionPolicy&&, Args&&... args) {
+    return add(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) swap_elements(ExecutionPolicy&&, Args&&... args) {
+    return swap_elements(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) dot(ExecutionPolicy&&, Args&&... args) {
+    return dot(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) dotc(ExecutionPolicy&&, Args&&... args) {
+    return dotc(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) vector_two_norm(ExecutionPolicy&&, Args&&... args) {
+    return vector_two_norm(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) vector_abs_sum(ExecutionPolicy&&, Args&&... args) {
+    return vector_abs_sum(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) vector_idx_abs_max(ExecutionPolicy&&, Args&&... args) {
+    return vector_idx_abs_max(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) matrix_frob_norm(ExecutionPolicy&&, Args&&... args) {
+    return matrix_frob_norm(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) matrix_one_norm(ExecutionPolicy&&, Args&&... args) {
+    return matrix_one_norm(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) matrix_inf_norm(ExecutionPolicy&&, Args&&... args) {
+    return matrix_inf_norm(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) matrix_vector_product(ExecutionPolicy&&, Args&&... args) {
+    return matrix_vector_product(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) symmetric_matrix_vector_product(ExecutionPolicy&&, Args&&... args) {
+    return symmetric_matrix_vector_product(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) hermitian_matrix_vector_product(ExecutionPolicy&&, Args&&... args) {
+    return hermitian_matrix_vector_product(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) triangular_matrix_vector_product(ExecutionPolicy&&, Args&&... args) {
+    return triangular_matrix_vector_product(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) triangular_matrix_vector_solve(ExecutionPolicy&&, Args&&... args) {
+    return triangular_matrix_vector_solve(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) matrix_product(ExecutionPolicy&&, Args&&... args) {
+    return matrix_product(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) symmetric_matrix_product(ExecutionPolicy&&, Args&&... args) {
+    return symmetric_matrix_product(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) hermitian_matrix_product(ExecutionPolicy&&, Args&&... args) {
+    return hermitian_matrix_product(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) triangular_matrix_product(ExecutionPolicy&&, Args&&... args) {
+    return triangular_matrix_product(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) triangular_matrix_matrix_left_solve(ExecutionPolicy&&, Args&&... args) {
+    return triangular_matrix_matrix_left_solve(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) triangular_matrix_matrix_right_solve(ExecutionPolicy&&, Args&&... args) {
+    return triangular_matrix_matrix_right_solve(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) triangular_matrix_left_product(ExecutionPolicy&&, Args&&... args) {
+    return triangular_matrix_left_product(std::forward<Args>(args)...);
+}
+
+template<class ExecutionPolicy, class... Args>
+    requires(is_execution_policy<remove_cvref_t<ExecutionPolicy>>::value)
+constexpr decltype(auto) triangular_matrix_right_product(ExecutionPolicy&&, Args&&... args) {
+    return triangular_matrix_right_product(std::forward<Args>(args)...);
 }
 
 } /* namespace linalg */
