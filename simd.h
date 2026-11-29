@@ -110,6 +110,42 @@ struct simd_is_complex : false_type {};
 template<class F>
 struct simd_is_complex<complex<F>> : bool_constant<is_floating_point_v<F>> {};
 
+namespace detail {
+
+/* Required alignment contributed by one flag: aligned flags require the natural
+ * alignment (alignment_v is implementation-defined; here it is alignof the vector),
+ * overaligned<N> requires N, and other flags require nothing. */
+template<class Flag, size_t Natural>
+struct simd_flag_alignment : integral_constant<size_t, 1> {};
+
+template<size_t Natural>
+struct simd_flag_alignment<aligned_flag_t, Natural> : integral_constant<size_t, Natural> {};
+
+template<size_t N, size_t Natural>
+struct simd_flag_alignment<overaligned_flag_t<N>, Natural> : integral_constant<size_t, N> {};
+
+template<size_t Natural, class... Flags>
+constexpr size_t simd_required_alignment(flags<Flags...>) noexcept {
+    size_t required = 1;
+    ((required = required > simd_flag_alignment<Flags, Natural>::value
+                     ? required
+                     : simd_flag_alignment<Flags, Natural>::value), ...);
+    return required;
+}
+
+/* Preconditions of partial_load/partial_store: a pointer passed with the aligned
+ * or overaligned flags must be aligned as the flags require.  A violation traps
+ * (fail-closed) rather than reading or writing through a misaligned pointer. */
+template<size_t Natural, class Ptr, class... Flags>
+inline void simd_check_flag_alignment(Ptr p, flags<Flags...> f) {
+    const size_t required = simd_required_alignment<Natural>(f);
+    if (required > 1 && (reinterpret_cast<uintptr_t>(p) % required) != 0) {
+        __builtin_trap();
+    }
+}
+
+} /* namespace detail */
+
 template<class T, class Abi = detail::simd_native_abi<T>>
 class basic_vec {
     static_assert(detail::simd_vectorizable<T> || simd_is_complex<T>::value, "basic_vec requires a vectorizable element type");
@@ -607,10 +643,11 @@ constexpr auto unchecked_load(R&& r, const M& mask, flags<Flags...> = {}) {
 
 /* Partial load: lanes at or past the end of the range are value-initialized. */
 template<class V = void, class R, class... Flags>
-constexpr auto partial_load(R&& r, flags<Flags...> = {}) {
+constexpr auto partial_load(R&& r, flags<Flags...> f = {}) {
     using E = remove_cvref_t<decltype(*ranges::data(r))>;
     using Out = conditional_t<is_void_v<V>, vec<E>, V>;
     const auto* p = ranges::data(r);
+    detail::simd_check_flag_alignment<alignof(Out)>(p, f);
     const size_t n = static_cast<size_t>(ranges::size(r));
     return Out([&](auto ic) {
         constexpr simd_size_type k = decltype(ic)::value;
@@ -622,10 +659,11 @@ constexpr auto partial_load(R&& r, flags<Flags...> = {}) {
 /* Masked partial load: selected lanes past the end of the range are value-initialized. */
 template<class V = void, class R, class M, class... Flags>
     requires(simd_is_mask_type<M>::value)
-constexpr auto partial_load(R&& r, const M& mask, flags<Flags...> = {}) {
+constexpr auto partial_load(R&& r, const M& mask, flags<Flags...> f = {}) {
     using E = remove_cvref_t<decltype(*ranges::data(r))>;
     using Out = conditional_t<is_void_v<V>, vec<E>, V>;
     const auto* p = ranges::data(r);
+    detail::simd_check_flag_alignment<alignof(Out)>(p, f);
     const size_t n = static_cast<size_t>(ranges::size(r));
     return Out([&](auto ic) {
         constexpr simd_size_type k = decltype(ic)::value;
@@ -646,8 +684,9 @@ constexpr void unchecked_store(const basic_vec<T, Abi>& v, const typename basic_
 
 /* Partial store: writes only the lanes that fall inside the range. */
 template<class T, class Abi, class R, class... Flags>
-constexpr void partial_store(const basic_vec<T, Abi>& v, R&& r, flags<Flags...> = {}) {
+constexpr void partial_store(const basic_vec<T, Abi>& v, R&& r, flags<Flags...> f = {}) {
     auto* p = ranges::data(r);
+    detail::simd_check_flag_alignment<alignof(basic_vec<T, Abi>)>(p, f);
     const size_t n = static_cast<size_t>(ranges::size(r));
     for (simd_size_type i = 0; i < Abi::size; ++i) {
         if (static_cast<size_t>(i) < n) p[i] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
@@ -656,8 +695,9 @@ constexpr void partial_store(const basic_vec<T, Abi>& v, R&& r, flags<Flags...> 
 
 template<class T, class Abi, class M, class R, class... Flags>
     requires(simd_is_mask_type<M>::value)
-constexpr void partial_store(const basic_vec<T, Abi>& v, const M& mask, R&& r, flags<Flags...> = {}) {
+constexpr void partial_store(const basic_vec<T, Abi>& v, const M& mask, R&& r, flags<Flags...> f = {}) {
     auto* p = ranges::data(r);
+    detail::simd_check_flag_alignment<alignof(basic_vec<T, Abi>)>(p, f);
     const size_t n = static_cast<size_t>(ranges::size(r));
     for (simd_size_type i = 0; i < Abi::size; ++i) {
         if (mask[i] && static_cast<size_t>(i) < n) p[i] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
@@ -733,9 +773,10 @@ constexpr auto unchecked_load(It first, size_t n, flags<Flags...> = {}) {
 
 template<class V = void, class It, class... Flags>
     requires(is_pointer_v<It>)
-constexpr auto partial_load(It first, size_t n, flags<Flags...> = {}) {
+constexpr auto partial_load(It first, size_t n, flags<Flags...> f = {}) {
     using E = remove_cvref_t<decltype(*first)>;
     using Out = conditional_t<is_void_v<V>, vec<E>, V>;
+    detail::simd_check_flag_alignment<alignof(Out)>(first, f);
     return Out([&](auto ic) {
         constexpr simd_size_type k = decltype(ic)::value;
         return static_cast<size_t>(k) < n ? static_cast<typename Out::value_type>(first[k])
@@ -745,8 +786,8 @@ constexpr auto partial_load(It first, size_t n, flags<Flags...> = {}) {
 
 template<class V = void, class It, class... Flags>
     requires(is_pointer_v<It>)
-constexpr auto partial_load(It first, It last, flags<Flags...> = {}) {
-    return partial_load<V>(first, static_cast<size_t>(last - first));
+constexpr auto partial_load(It first, It last, flags<Flags...> f = {}) {
+    return partial_load<V>(first, static_cast<size_t>(last - first), f);
 }
 
 template<class T, class Abi, class It, class... Flags>
@@ -760,7 +801,8 @@ constexpr void unchecked_store(const basic_vec<T, Abi>& v, It first, size_t n, f
 
 template<class T, class Abi, class It, class... Flags>
     requires(is_pointer_v<It>)
-constexpr void partial_store(const basic_vec<T, Abi>& v, It first, size_t n, flags<Flags...> = {}) {
+constexpr void partial_store(const basic_vec<T, Abi>& v, It first, size_t n, flags<Flags...> f = {}) {
+    detail::simd_check_flag_alignment<alignof(basic_vec<T, Abi>)>(first, f);
     for (simd_size_type i = 0; i < Abi::size; ++i) {
         if (static_cast<size_t>(i) < n) first[i] = static_cast<remove_cvref_t<decltype(*first)>>(v[i]);
     }
