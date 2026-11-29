@@ -325,15 +325,21 @@ public:
     public:
         constexpr explicit scheduler(run_loop* loop) noexcept : loop_(loop) {}
 
+        /* The receiver is copied into both completion paths; only one runs. */
         template<class R>
         struct operation {
             R receiver;
             run_loop* loop;
 
             constexpr void start() noexcept {
-                loop->push([r = std::move(receiver)]() mutable {
-                    execution::set_value(std::move(r));
-                });
+                R complete_copy = receiver;
+                loop->enqueue(task{
+                    [r = std::move(complete_copy)]() mutable {
+                        execution::set_value(std::move(r));
+                    },
+                    [r = receiver]() mutable {
+                        execution::set_stopped(std::move(r));
+                    }});
             }
         };
 
@@ -357,27 +363,47 @@ public:
         run_loop* loop_;
     };
 
+    /* A queued unit of work and its cancellation path. */
+    struct task {
+        function<void()> complete;
+        function<void()> cancel;
+    };
+
     run_loop() = default;
     run_loop(const run_loop&) = delete;
     run_loop& operator=(const run_loop&) = delete;
 
     scheduler get_scheduler() noexcept { return scheduler(this); }
 
+    /* Requests stop: queued work completes with set_stopped, and later
+     * schedules are cancelled as soon as they are started. */
+    void request_stop() noexcept { stop_requested_ = true; }
+    bool stop_requested() const noexcept { return stop_requested_; }
+
     /* Runs queued work until the queue is empty. */
     void run() {
         while (!queue_.empty()) {
-            auto task = std::move(queue_.front());
+            task next = std::move(queue_.front());
             queue_.pop_front();
-            task();
+            if (stop_requested_) {
+                next.cancel();
+            } else {
+                next.complete();
+            }
         }
     }
 
 private:
-    void push(function<void()> task) {
-        queue_.push_back(std::move(task));
+    void enqueue(task t) {
+        if (stop_requested_) {
+            t.cancel();
+            return;
+        }
+        queue_.push_back(std::move(t));
     }
 
-    deque<function<void()>> queue_;
+    bool stop_requested_ = false;
+    deque<task> queue_;
 };
 
 /* ------------------------------------------------------------------ */
