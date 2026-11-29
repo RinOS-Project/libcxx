@@ -983,6 +983,29 @@ struct sender_completions<then_sender<S, F>> {
                                               typename detail::non_value_sigs<source>::type>::type;
 };
 
+/* bulk keeps its source's completion signatures. */
+template<class S, class Shape, class F>
+struct sender_completions<bulk_sender<S, Shape, F>> {
+    using type = typename sender_completions<S>::type;
+};
+
+/* stop_when adds set_stopped_t() to its source's signatures. */
+template<class S>
+struct sender_completions<stop_when_sender<S>> {
+    using type = typename detail::concat_sigs<typename sender_completions<S>::type,
+                                              completion_signatures<set_stopped_t()>>::type;
+};
+
+/* let_value completes as the continuation sender does, and keeps the source's
+ * error and stopped signatures. */
+template<class S, class F>
+struct sender_completions<let_value_sender<S, F>> {
+    using continuation = typename detail::let_value_result<typename S::sync_value_type, F>::type;
+    using continuation_sigs = typename sender_completions<continuation>::type;
+    using source_sigs = typename detail::non_value_sigs<typename sender_completions<S>::type>::type;
+    using type = typename detail::concat_sigs<continuation_sigs, source_sigs>::type;
+};
+
 } /* namespace execution */
 } /* namespace std */
 
