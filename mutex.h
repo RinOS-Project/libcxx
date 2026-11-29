@@ -205,7 +205,7 @@ struct mutex_timed_lock_strategy {
             if (remaining_nanoseconds > recheck_nanoseconds)
                 remaining_nanoseconds = recheck_nanoseconds;
             struct timespec deadline = {};
-#if defined(RIN_LIBC_PTHREAD_HEADER)
+#if defined(RIN_LIBC_PTHREAD_HEADER) && !defined(RIN_FREESTANDING)
             if (!mutex_monotonic_deadline(remaining_nanoseconds, deadline))
                 return pthread_mutex_trylock(mutex);
             const int result = pthread_mutex_clocklock(
@@ -226,7 +226,7 @@ struct mutex_timed_lock_strategy<chrono::steady_clock> {
     static int wait(
         pthread_mutex_t* mutex,
         const chrono::time_point<chrono::steady_clock, Duration>& timeout_time) {
-#if defined(RIN_LIBC_PTHREAD_HEADER)
+#if defined(RIN_LIBC_PTHREAD_HEADER) && !defined(RIN_FREESTANDING)
         struct timespec deadline = {};
         if (!mutex_epoch_timespec_deadline(timeout_time.time_since_epoch(),
                                            deadline))
