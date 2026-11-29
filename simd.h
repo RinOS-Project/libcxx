@@ -491,6 +491,7 @@ constexpr void unchecked_store(const basic_vec<T, Abi>& v, R&& r, flags<Flags...
 
 /* Masked load: lanes whose mask bit is false are value-initialized. */
 template<class V = void, class R, class M, class... Flags>
+    requires(simd_is_mask_type<M>::value)
 constexpr auto unchecked_load(R&& r, const M& mask, flags<Flags...> = {}) {
     using E = remove_cvref_t<decltype(*ranges::data(r))>;
     using Out = conditional_t<is_void_v<V>, vec<E>, V>;
@@ -517,6 +518,7 @@ constexpr auto partial_load(R&& r, flags<Flags...> = {}) {
 
 /* Masked partial load: selected lanes past the end of the range are value-initialized. */
 template<class V = void, class R, class M, class... Flags>
+    requires(simd_is_mask_type<M>::value)
 constexpr auto partial_load(R&& r, const M& mask, flags<Flags...> = {}) {
     using E = remove_cvref_t<decltype(*ranges::data(r))>;
     using Out = conditional_t<is_void_v<V>, vec<E>, V>;
@@ -550,6 +552,7 @@ constexpr void partial_store(const basic_vec<T, Abi>& v, R&& r, flags<Flags...> 
 }
 
 template<class T, class Abi, class M, class R, class... Flags>
+    requires(simd_is_mask_type<M>::value)
 constexpr void partial_store(const basic_vec<T, Abi>& v, const M& mask, R&& r, flags<Flags...> = {}) {
     auto* p = ranges::data(r);
     const size_t n = static_cast<size_t>(ranges::size(r));
@@ -609,6 +612,54 @@ constexpr void partial_scatter_to(const basic_vec<T, Abi>& v, const basic_vec<I,
     for (simd_size_type i = 0; i < Abi::size; ++i) {
         const size_t idx = static_cast<size_t>(indices[i]);
         if (idx < n) p[idx] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
+    }
+}
+
+/* (first, n) and (first, last) pointer-range forms of the contiguous load/store. */
+template<class V = void, class It, class... Flags>
+    requires(is_pointer_v<It>)
+constexpr auto unchecked_load(It first, size_t n, flags<Flags...> = {}) {
+    using E = remove_cvref_t<decltype(*first)>;
+    using Out = conditional_t<is_void_v<V>, vec<E>, V>;
+    if (n != static_cast<size_t>(Out::size())) __builtin_trap();
+    return Out([&](auto ic) {
+        constexpr simd_size_type k = decltype(ic)::value;
+        return static_cast<typename Out::value_type>(first[k]);
+    });
+}
+
+template<class V = void, class It, class... Flags>
+    requires(is_pointer_v<It>)
+constexpr auto partial_load(It first, size_t n, flags<Flags...> = {}) {
+    using E = remove_cvref_t<decltype(*first)>;
+    using Out = conditional_t<is_void_v<V>, vec<E>, V>;
+    return Out([&](auto ic) {
+        constexpr simd_size_type k = decltype(ic)::value;
+        return static_cast<size_t>(k) < n ? static_cast<typename Out::value_type>(first[k])
+                                          : typename Out::value_type();
+    });
+}
+
+template<class V = void, class It, class... Flags>
+    requires(is_pointer_v<It>)
+constexpr auto partial_load(It first, It last, flags<Flags...> = {}) {
+    return partial_load<V>(first, static_cast<size_t>(last - first));
+}
+
+template<class T, class Abi, class It, class... Flags>
+    requires(is_pointer_v<It>)
+constexpr void unchecked_store(const basic_vec<T, Abi>& v, It first, size_t n, flags<Flags...> = {}) {
+    if (n != static_cast<size_t>(Abi::size)) __builtin_trap();
+    for (simd_size_type i = 0; i < Abi::size; ++i) {
+        first[i] = static_cast<remove_cvref_t<decltype(*first)>>(v[i]);
+    }
+}
+
+template<class T, class Abi, class It, class... Flags>
+    requires(is_pointer_v<It>)
+constexpr void partial_store(const basic_vec<T, Abi>& v, It first, size_t n, flags<Flags...> = {}) {
+    for (simd_size_type i = 0; i < Abi::size; ++i) {
+        if (static_cast<size_t>(i) < n) first[i] = static_cast<remove_cvref_t<decltype(*first)>>(v[i]);
     }
 }
 
