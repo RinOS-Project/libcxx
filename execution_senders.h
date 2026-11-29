@@ -32,6 +32,45 @@
 namespace std {
 namespace execution {
 
+/* Multi-value channel: a sender whose value is several arguments publishes
+ * sender_values<Vs...>.  One value publishes the value itself; none publishes void. */
+template<class... Vs>
+struct sender_values {};
+
+template<class... Vs>
+struct value_shape {
+    using type = sender_values<Vs...>;
+};
+
+template<class V>
+struct value_shape<V> {
+    using type = V;
+};
+
+template<>
+struct value_shape<> {
+    using type = void;
+};
+
+namespace detail {
+
+template<class Pack>
+struct value_shape_of;
+
+template<class... Vs>
+struct value_shape_of<sender_values<Vs...>> {
+    using type = typename value_shape<Vs...>::type;
+};
+
+template<class T>
+struct is_sender_values : false_type {};
+
+template<class... Vs>
+struct is_sender_values<sender_values<Vs...>> : true_type {};
+
+} /* namespace detail */
+
+
 template<class T>
 using senders_remove_cvref_t = remove_cvref_t<T>;
 
@@ -141,6 +180,11 @@ struct senders_sync_result<void> {
     using type = bool;
 };
 
+template<class... Vs>
+struct senders_sync_result<sender_values<Vs...>> {
+    using type = optional<tuple<Vs...>>;
+};
+
 } /* namespace detail */
 
 namespace detail {
@@ -150,9 +194,14 @@ struct senders_just_value {
     using type = void;
 };
 
-template<class V, class... Rest>
-struct senders_just_value<V, Rest...> {
+template<class V>
+struct senders_just_value<V> {
     using type = V;
+};
+
+template<class V, class W, class... Rest>
+struct senders_just_value<V, W, Rest...> {
+    using type = sender_values<V, W, Rest...>;
 };
 
 } /* namespace detail */
@@ -273,6 +322,11 @@ struct senders_then_result<void, F> {
     using type = decltype(invoke(declval<F&>()));
 };
 
+template<class F, class... Vs>
+struct senders_then_result<sender_values<Vs...>, F> {
+    using type = decltype(invoke(declval<F&>(), declval<Vs>()...));
+};
+
 } /* namespace detail */
 
 template<class S, class F>
@@ -310,7 +364,7 @@ struct sync_wait_receiver {
         if constexpr (is_void_v<V>) {
             *result = true;
         } else {
-            *result = V(std::forward<Vs>(vs)...);
+            *result = typename senders_sync_result<V>::type::value_type(std::forward<Vs>(vs)...);
         }
     }
 
@@ -441,12 +495,50 @@ private:
 
 namespace detail {
 
-template<class S>
-using when_all_value_t = conditional_t<is_void_v<typename S::sync_value_type>, bool, typename S::sync_value_type>;
+/* Marker for a child that completes with no value, so it contributes no argument. */
+struct when_all_void_t {};
 
-/* Shared completion state for one when_all operation.  Children run
- * synchronously inside start(), which owns this state, so the pointers the
- * child receivers hold stay valid for the whole run. */
+template<class S>
+using when_all_value_t = conditional_t<is_void_v<typename S::sync_value_type>,
+                                       when_all_void_t, typename S::sync_value_type>;
+
+/* Packs a child's value as the argument list it contributes. */
+template<class T>
+struct when_all_contrib {
+    using type = sender_values<T>;
+};
+
+template<>
+struct when_all_contrib<void> {
+    using type = sender_values<>;
+};
+
+template<class... Packs>
+struct when_all_concat;
+
+template<>
+struct when_all_concat<> {
+    using type = sender_values<>;
+};
+
+template<class... A>
+struct when_all_concat<sender_values<A...>> {
+    using type = sender_values<A...>;
+};
+
+template<class... A, class... B, class... Rest>
+struct when_all_concat<sender_values<A...>, sender_values<B...>, Rest...> {
+    using type = typename when_all_concat<sender_values<A..., B...>, Rest...>::type;
+};
+
+template<class... Senders>
+using when_all_values_t = typename when_all_concat<
+    typename when_all_contrib<typename Senders::sync_value_type>::type...>::type;
+
+/* Shared completion state for one when_all operation.  Children run synchronously
+ * inside start(), which owns this state, so the child receivers' pointers stay
+ * valid for the whole run.  Completion delivers each non-void child's value as a
+ * separate argument, as P2300 specifies. */
 template<class R, class... Vs>
 struct when_all_state {
     R receiver;
@@ -454,16 +546,14 @@ struct when_all_state {
     size_t remaining = sizeof...(Vs);
     bool finished = false;
 
-    template<class V>
-    constexpr void complete_value(size_t index, V&& v) {
+    template<size_t I, class V>
+    constexpr void complete_value(V&& v) {
         if (finished) return;
-        store_value(index, std::forward<V>(v), make_index_sequence<sizeof...(Vs)>());
+        using Slot = typename tuple_element<I, tuple<Vs...>>::type;
+        get<I>(slots) = static_cast<Slot>(std::forward<V>(v));
         if (--remaining == 0) {
             finished = true;
-            tuple<Vs...> values = apply([](auto&... os) {
-                return tuple<Vs...>(std::move(*os)...);
-            }, slots);
-            execution::set_value(std::move(receiver), std::move(values));
+            deliver(make_index_sequence<sizeof...(Vs)>());
         }
     }
 
@@ -480,26 +570,37 @@ struct when_all_state {
         execution::set_stopped(std::move(receiver));
     }
 
-private:
-    template<class V, size_t... I>
-    constexpr void store_value(size_t index, V&& v, index_sequence<I...>) {
-        ((index == I ? (get<I>(slots) = static_cast<typename tuple_element<I, tuple<Vs...>>::type>(
-                           std::forward<V>(v)), 0) : 0), ...);
+    template<size_t I>
+    constexpr auto contribution() {
+        using V = typename tuple_element<I, tuple<Vs...>>::type;
+        if constexpr (is_same_v<V, when_all_void_t>) {
+            return tuple<>();
+        } else {
+            return tuple<V>(std::move(*get<I>(slots)));
+        }
+    }
+
+    template<size_t... I>
+    constexpr void deliver(index_sequence<I...>) {
+        auto args = tuple_cat(contribution<I>()...);
+        apply([this](auto&&... xs) {
+            execution::set_value(std::move(receiver), std::forward<decltype(xs)>(xs)...);
+        }, std::move(args));
     }
 };
 
-template<class State>
+template<class State, size_t I>
 struct when_all_child_receiver {
     State* state;
-    size_t index;
 
     template<class V>
+        requires(!is_same_v<remove_cvref_t<V>, when_all_void_t>)
     constexpr void set_value(V&& v) && {
-        state->complete_value(index, std::forward<V>(v));
+        state->template complete_value<I>(std::forward<V>(v));
     }
 
     constexpr void set_value() && {
-        state->complete_value(index, true);
+        state->template complete_value<I>(when_all_void_t{});
     }
 
     template<class E>
@@ -514,11 +615,15 @@ struct when_all_child_receiver {
 
 } /* namespace detail */
 
-/* when_all: completes with a tuple of every child's single value, or with the
- * first error or stop.  Children are started in order from start(). */
+/* when_all: completes with one set_value carrying every non-void child's value, or
+ * with the first error or stop.  Children are started in order from start(). */
 template<class... Senders>
 struct when_all_sender {
-    using sync_value_type = tuple<detail::when_all_value_t<Senders>...>;
+    static_assert(!(detail::is_sender_values<typename Senders::sync_value_type>::value || ...),
+                  "when_all does not flatten nested multi-value children");
+
+    using sync_value_type = typename detail::value_shape_of<detail::when_all_values_t<Senders...>>::type;
+
     tuple<Senders...> children;
 
     template<class R>
@@ -542,7 +647,7 @@ struct when_all_sender {
         template<size_t I>
         constexpr void run_child(state_type& state) {
             auto op = execution::connect(get<I>(children),
-                                         detail::when_all_child_receiver<state_type>{&state, I});
+                                         detail::when_all_child_receiver<state_type, I>{&state});
             execution::start(op);
         }
     };
@@ -597,6 +702,11 @@ struct let_value_result {
 template<class F>
 struct let_value_result<void, F> {
     using type = decltype(invoke(declval<F&>()));
+};
+
+template<class F, class... Vs>
+struct let_value_result<sender_values<Vs...>, F> {
+    using type = decltype(invoke(declval<F&>(), declval<Vs>()...));
 };
 
 } /* namespace detail */
@@ -1069,6 +1179,42 @@ struct sender_completions<let_stopped_sender<S, F>> {
         typename detail::drop_sigs<detail::sig_is_stopped, source>::type,
         typename sender_completions<continuation>::type>::type;
     using type = conditional_t<detail::any_sig<detail::sig_is_stopped, source>::value, replaced, source>;
+};
+
+/* when_all completes with one set_value_t(Vs...) carrying every non-void child's
+ * value, plus the children's error and stopped signatures. */
+template<class... Sigs>
+struct sender_completions_concat_all;
+
+template<>
+struct sender_completions_concat_all<> {
+    using type = completion_signatures<>;
+};
+
+template<class... A>
+struct sender_completions_concat_all<completion_signatures<A...>> {
+    using type = completion_signatures<A...>;
+};
+
+template<class... A, class... B, class... Rest>
+struct sender_completions_concat_all<completion_signatures<A...>, completion_signatures<B...>, Rest...> {
+    using type = typename sender_completions_concat_all<completion_signatures<A..., B...>, Rest...>::type;
+};
+
+template<class Pack>
+struct when_all_value_sig;
+
+template<class... Vs>
+struct when_all_value_sig<sender_values<Vs...>> {
+    using type = completion_signatures<set_value_t(Vs...)>;
+};
+
+template<class... Senders>
+struct sender_completions<when_all_sender<Senders...>> {
+    using type = typename detail::concat_sigs<
+        typename when_all_value_sig<detail::when_all_values_t<Senders...>>::type,
+        typename sender_completions_concat_all<
+            typename detail::non_value_sigs<typename sender_completions<Senders>::type>::type...>::type>::type;
 };
 
 } /* namespace execution */
