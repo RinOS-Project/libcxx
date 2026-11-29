@@ -478,14 +478,18 @@ public:
     /* Requests stop: queued work completes with set_stopped, and later
      * schedules are cancelled as soon as they are started. */
     void request_stop() noexcept { stop_requested_ = true; }
-    bool stop_requested() const noexcept { return stop_requested_; }
+    bool stop_requested() const noexcept { return stop_requested_ || external_stop_requested(); }
+
+    /* Binds an external stop predicate (for example a stop token's stop_requested).
+     * Queued work is cancelled once the predicate reports a stop. */
+    void bind_stop(function<bool()> predicate) { external_stop_ = std::move(predicate); }
 
     /* Runs queued work until the queue is empty. */
     void run() {
         while (!queue_.empty()) {
             task next = std::move(queue_.front());
             queue_.pop_front();
-            if (stop_requested_) {
+            if (stop_requested()) {
                 next.cancel();
             } else {
                 next.complete();
@@ -495,14 +499,19 @@ public:
 
 private:
     void enqueue(task t) {
-        if (stop_requested_) {
+        if (stop_requested()) {
             t.cancel();
             return;
         }
         queue_.push_back(std::move(t));
     }
 
+    bool external_stop_requested() const {
+        return external_stop_ && external_stop_();
+    }
+
     bool stop_requested_ = false;
+    function<bool()> external_stop_{};
     deque<task> queue_;
 };
 
