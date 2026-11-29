@@ -503,6 +503,68 @@ constexpr when_all_sender<remove_cvref_t<Senders>...> when_all(Senders&&... send
     return {tuple<remove_cvref_t<Senders>...>(std::forward<Senders>(senders)...)};
 }
 
+/* ------------------------------------------------------------------ */
+/* let_value                                                           */
+/* ------------------------------------------------------------------ */
+
+namespace detail {
+
+/* The sender returned by the callback is connected to the outer receiver and
+ * started from inside set_value.  Synchronous senders complete before that
+ * call returns; queued senders keep only the receiver they moved. */
+template<class F, class R>
+struct let_value_receiver {
+    R receiver;
+    F function;
+
+    template<class... Vs>
+    constexpr void set_value(Vs&&... vs) && {
+        auto next = invoke(function, std::forward<Vs>(vs)...);
+        auto op = execution::connect(std::move(next), std::move(receiver));
+        execution::start(op);
+    }
+
+    template<class E>
+    constexpr void set_error(E&& e) && {
+        execution::set_error(std::move(receiver), std::forward<E>(e));
+    }
+
+    constexpr void set_stopped() && {
+        execution::set_stopped(std::move(receiver));
+    }
+};
+
+template<class V, class F>
+struct let_value_result {
+    using type = decltype(invoke(declval<F&>(), declval<V>()));
+};
+
+template<class F>
+struct let_value_result<void, F> {
+    using type = decltype(invoke(declval<F&>()));
+};
+
+} /* namespace detail */
+
+template<class S, class F>
+struct let_value_sender {
+    using sync_value_type = typename detail::let_value_result<typename S::sync_value_type, F>::type::sync_value_type;
+
+    S sender;
+    F function;
+
+    template<class R>
+    constexpr auto connect(R&& r) const {
+        return execution::connect(sender, detail::let_value_receiver<F, remove_cvref_t<R>>{
+                                              std::forward<R>(r), function});
+    }
+};
+
+template<class S, class F>
+constexpr let_value_sender<remove_cvref_t<S>, remove_cvref_t<F>> let_value(S&& s, F&& f) {
+    return {std::forward<S>(s), std::forward<F>(f)};
+}
+
 } /* namespace execution */
 } /* namespace std */
 
