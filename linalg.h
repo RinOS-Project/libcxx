@@ -1431,6 +1431,194 @@ constexpr decltype(auto) triangular_matrix_right_product(ExecutionPolicy&&, Args
     return triangular_matrix_right_product(std::forward<Args>(args)...);
 }
 
+/* ------------------------------------------------------------------ */
+/* Rank-k and rank-2k updates                                          */
+/* ------------------------------------------------------------------ */
+
+namespace detail {
+
+/* Real part of alpha for the hermitian updates (real-if-needed). */
+template<class T>
+constexpr auto linalg_real_if_needed(const T& x) {
+    if constexpr (is_arithmetic_v<T>) {
+        return x;
+    } else {
+        return x.real();
+    }
+}
+
+/* Writes C(i, j) = init(i, j) + alpha * prod(i, j) for the stored triangle of C
+ * only.  The standard fixes the Effects over C but not which triangle is
+ * written; this implementation writes the triangle named by Triangle, which is
+ * the only triangle a layout_blas_packed C can hold. */
+template<class Triangle, class Alpha, class Prod, class Init, class OutMat>
+constexpr void linalg_rank_core(size_t n, Alpha alpha, Prod prod, Init init, OutMat C) {
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+            if (!linalg_stored<Triangle>(i, j)) continue;
+            C(i, j) = static_cast<typename OutMat::value_type>(
+                init(i, j) + static_cast<typename OutMat::value_type>(alpha) * prod(i, j));
+        }
+    }
+}
+
+} /* namespace detail */
+
+/* C = alpha A A^T (symmetric) and C = alpha A A^H (hermitian). */
+template<detail::linalg_scalar Scalar, detail::linalg_matrix_view InMat,
+         detail::linalg_matrix_view OutMat, detail::linalg_triangle Triangle>
+constexpr void symmetric_matrix_rank_k_update(Scalar alpha, InMat A, OutMat C, Triangle) {
+    if (A.extent(0) != C.extent(0) || A.extent(0) != C.extent(1)) detail::linalg_contract_fail();
+    detail::linalg_rank_core<Triangle>(static_cast<size_t>(A.extent(0)), alpha,
+        [&](size_t i, size_t j) {
+            typename OutMat::value_type s{};
+            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k)
+                s = static_cast<typename OutMat::value_type>(s + A(i, k) * A(j, k));
+            return s;
+        },
+        [](size_t, size_t) { return typename OutMat::value_type{}; }, C);
+}
+
+/* C = E + alpha A A^T; E is read only from the stored triangle, mirrored. */
+template<detail::linalg_scalar Scalar, detail::linalg_matrix_view InMat1,
+         detail::linalg_matrix_view InMat2, detail::linalg_matrix_view OutMat,
+         detail::linalg_triangle Triangle>
+constexpr void symmetric_matrix_rank_k_update(Scalar alpha, InMat1 A, InMat2 E, OutMat C, Triangle) {
+    if (A.extent(0) != C.extent(0) || A.extent(0) != C.extent(1) ||
+        E.extent(0) != C.extent(0) || E.extent(1) != C.extent(1)) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_rank_core<Triangle>(static_cast<size_t>(A.extent(0)), alpha,
+        [&](size_t i, size_t j) {
+            typename OutMat::value_type s{};
+            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k)
+                s = static_cast<typename OutMat::value_type>(s + A(i, k) * A(j, k));
+            return s;
+        },
+        [&](size_t i, size_t j) {
+            return static_cast<typename OutMat::value_type>(
+                detail::linalg_selfadjoint_at<InMat2, Triangle, false>(E, i, j));
+        }, C);
+}
+
+template<detail::linalg_scalar Scalar, detail::linalg_matrix_view InMat,
+         detail::linalg_matrix_view OutMat, detail::linalg_triangle Triangle>
+constexpr void hermitian_matrix_rank_k_update(Scalar alpha, InMat A, OutMat C, Triangle) {
+    if (A.extent(0) != C.extent(0) || A.extent(0) != C.extent(1)) detail::linalg_contract_fail();
+    detail::linalg_rank_core<Triangle>(static_cast<size_t>(A.extent(0)),
+        detail::linalg_real_if_needed(alpha),
+        [&](size_t i, size_t j) {
+            typename OutMat::value_type s{};
+            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k)
+                s = static_cast<typename OutMat::value_type>(s + A(i, k) * detail::linalg_conj(A(j, k)));
+            return s;
+        },
+        [](size_t, size_t) { return typename OutMat::value_type{}; }, C);
+}
+
+template<detail::linalg_scalar Scalar, detail::linalg_matrix_view InMat1,
+         detail::linalg_matrix_view InMat2, detail::linalg_matrix_view OutMat,
+         detail::linalg_triangle Triangle>
+constexpr void hermitian_matrix_rank_k_update(Scalar alpha, InMat1 A, InMat2 E, OutMat C, Triangle) {
+    if (A.extent(0) != C.extent(0) || A.extent(0) != C.extent(1) ||
+        E.extent(0) != C.extent(0) || E.extent(1) != C.extent(1)) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_rank_core<Triangle>(static_cast<size_t>(A.extent(0)),
+        detail::linalg_real_if_needed(alpha),
+        [&](size_t i, size_t j) {
+            typename OutMat::value_type s{};
+            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k)
+                s = static_cast<typename OutMat::value_type>(s + A(i, k) * detail::linalg_conj(A(j, k)));
+            return s;
+        },
+        [&](size_t i, size_t j) {
+            return static_cast<typename OutMat::value_type>(
+                detail::linalg_selfadjoint_at<InMat2, Triangle, true>(E, i, j));
+        }, C);
+}
+
+/* C = A B^T + B A^T (symmetric) and C = A B^H + B A^H (hermitian). */
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view OutMat, detail::linalg_triangle Triangle>
+constexpr void symmetric_matrix_rank_2k_update(InMat1 A, InMat2 B, OutMat C, Triangle) {
+    if (A.extent(0) != C.extent(0) || A.extent(0) != C.extent(1) ||
+        A.extent(0) != B.extent(0) || A.extent(1) != B.extent(1)) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_rank_core<Triangle>(static_cast<size_t>(A.extent(0)), 1,
+        [&](size_t i, size_t j) {
+            typename OutMat::value_type s{};
+            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k)
+                s = static_cast<typename OutMat::value_type>(s + A(i, k) * B(j, k) + B(i, k) * A(j, k));
+            return s;
+        },
+        [](size_t, size_t) { return typename OutMat::value_type{}; }, C);
+}
+
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view InMat3, detail::linalg_matrix_view OutMat,
+         detail::linalg_triangle Triangle>
+constexpr void symmetric_matrix_rank_2k_update(InMat1 A, InMat2 B, InMat3 E, OutMat C, Triangle) {
+    if (A.extent(0) != C.extent(0) || A.extent(0) != C.extent(1) ||
+        A.extent(0) != B.extent(0) || A.extent(1) != B.extent(1) ||
+        E.extent(0) != C.extent(0) || E.extent(1) != C.extent(1)) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_rank_core<Triangle>(static_cast<size_t>(A.extent(0)), 1,
+        [&](size_t i, size_t j) {
+            typename OutMat::value_type s{};
+            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k)
+                s = static_cast<typename OutMat::value_type>(s + A(i, k) * B(j, k) + B(i, k) * A(j, k));
+            return s;
+        },
+        [&](size_t i, size_t j) {
+            return static_cast<typename OutMat::value_type>(
+                detail::linalg_selfadjoint_at<InMat3, Triangle, false>(E, i, j));
+        }, C);
+}
+
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view OutMat, detail::linalg_triangle Triangle>
+constexpr void hermitian_matrix_rank_2k_update(InMat1 A, InMat2 B, OutMat C, Triangle) {
+    if (A.extent(0) != C.extent(0) || A.extent(0) != C.extent(1) ||
+        A.extent(0) != B.extent(0) || A.extent(1) != B.extent(1)) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_rank_core<Triangle>(static_cast<size_t>(A.extent(0)), 1,
+        [&](size_t i, size_t j) {
+            typename OutMat::value_type s{};
+            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k)
+                s = static_cast<typename OutMat::value_type>(
+                    s + A(i, k) * detail::linalg_conj(B(j, k)) + B(i, k) * detail::linalg_conj(A(j, k)));
+            return s;
+        },
+        [](size_t, size_t) { return typename OutMat::value_type{}; }, C);
+}
+
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view InMat3, detail::linalg_matrix_view OutMat,
+         detail::linalg_triangle Triangle>
+constexpr void hermitian_matrix_rank_2k_update(InMat1 A, InMat2 B, InMat3 E, OutMat C, Triangle) {
+    if (A.extent(0) != C.extent(0) || A.extent(0) != C.extent(1) ||
+        A.extent(0) != B.extent(0) || A.extent(1) != B.extent(1) ||
+        E.extent(0) != C.extent(0) || E.extent(1) != C.extent(1)) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_rank_core<Triangle>(static_cast<size_t>(A.extent(0)), 1,
+        [&](size_t i, size_t j) {
+            typename OutMat::value_type s{};
+            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k)
+                s = static_cast<typename OutMat::value_type>(
+                    s + A(i, k) * detail::linalg_conj(B(j, k)) + B(i, k) * detail::linalg_conj(A(j, k)));
+            return s;
+        },
+        [&](size_t i, size_t j) {
+            return static_cast<typename OutMat::value_type>(
+                detail::linalg_selfadjoint_at<InMat3, Triangle, true>(E, i, j));
+        }, C);
+}
+
 } /* namespace linalg */
 } /* namespace std */
 
