@@ -728,6 +728,77 @@ constexpr when_all_sender<remove_cvref_t<Senders>...> when_all(Senders&&... send
 }
 
 /* ------------------------------------------------------------------ */
+/* Heap-owned inner operations                                         */
+/* ------------------------------------------------------------------ */
+
+namespace detail {
+
+/* An inner operation state that adaptors start from inside a completion (let_*,
+ * stop_when).  It is type-erased and owned through a shared box, so it outlives the
+ * start call even when the inner sender completes asynchronously. */
+struct owned_op_base {
+    virtual ~owned_op_base() = default;
+    virtual void start() = 0;
+};
+
+template<class Op>
+struct owned_op_model final : owned_op_base {
+    Op op;
+
+    /* Constructs the operation from a prvalue, so the non-movable state is elided. */
+    template<class F>
+    explicit owned_op_model(F&& make) : op(make()) {}
+
+    void start() override {
+        execution::start(op);
+    }
+};
+
+struct owned_op_box {
+    unique_ptr<owned_op_base> op;
+};
+
+/* Forwards completions and releases the box at completion, which breaks the
+ * box-to-operation-to-receiver cycle once the inner sender has completed. */
+template<class R>
+struct owned_receiver {
+    R receiver;
+    shared_ptr<owned_op_box> box;
+
+    template<class... Vs>
+    constexpr void set_value(Vs&&... vs) && {
+        auto keep = std::move(box);
+        execution::set_value(std::move(receiver), std::forward<Vs>(vs)...);
+    }
+
+    template<class E>
+    constexpr void set_error(E&& e) && {
+        auto keep = std::move(box);
+        execution::set_error(std::move(receiver), std::forward<E>(e));
+    }
+
+    constexpr void set_stopped() && {
+        auto keep = std::move(box);
+        execution::set_stopped(std::move(receiver));
+    }
+};
+
+/* Connects the sender to the receiver, owns the operation, and starts it. */
+template<class S, class R>
+void start_owned(S&& s, R&& r) {
+    auto box = make_shared<owned_op_box>();
+    auto connect_owned = [&]() {
+        return execution::connect(std::forward<S>(s),
+                                  owned_receiver<remove_cvref_t<R>>{std::forward<R>(r), box});
+    };
+    using Op = decltype(connect_owned());
+    box->op = make_unique<owned_op_model<Op>>(connect_owned);
+    box->op->start();
+}
+
+} /* namespace detail */
+
+/* ------------------------------------------------------------------ */
 /* let_value                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -745,8 +816,7 @@ struct let_value_receiver {
     template<class... Vs>
     constexpr void set_value(Vs&&... vs) && {
         auto next = invoke(function, std::forward<Vs>(vs)...);
-        auto op = execution::connect(std::move(next), std::move(receiver));
-        execution::start(op);
+        detail::start_owned(std::move(next), std::move(receiver));
     }
 
     template<class E>
@@ -786,9 +856,6 @@ struct let_value_sender {
     template<class R>
     constexpr auto connect(R&& r) const {
         using next_sender = typename detail::let_value_result<typename S::sync_value_type, F>::type;
-        static_assert(detail::sender_completes_inline<S>::value &&
-                          detail::sender_completes_inline<next_sender>::value,
-                      "let_value currently requires inline source and continuation senders");
         return execution::connect(sender, detail::let_value_receiver<F, remove_cvref_t<R>>{
                                               std::forward<R>(r), function});
     }
@@ -818,8 +885,7 @@ struct let_error_receiver {
     template<class E>
     constexpr void set_error(E&& e) && {
         auto next = invoke(function, std::forward<E>(e));
-        auto op = execution::connect(std::move(next), std::move(receiver));
-        execution::start(op);
+        detail::start_owned(std::move(next), std::move(receiver));
     }
 
     constexpr void set_stopped() && {
@@ -844,8 +910,7 @@ struct let_stopped_receiver {
 
     constexpr void set_stopped() && {
         auto next = invoke(function);
-        auto op = execution::connect(std::move(next), std::move(receiver));
-        execution::start(op);
+        detail::start_owned(std::move(next), std::move(receiver));
     }
 };
 
@@ -870,9 +935,6 @@ struct let_error_sender {
     template<class R>
     constexpr auto connect(R&& r) const {
         using next_sender = decltype(invoke(declval<F&>(), declval<exception_ptr>()));
-        static_assert(detail::sender_completes_inline<S>::value &&
-                          detail::sender_completes_inline<next_sender>::value,
-                      "let_error currently requires inline source and continuation senders");
         return execution::connect(sender, detail::let_error_receiver<F, remove_cvref_t<R>>{
                                               std::forward<R>(r), function});
     }
@@ -895,9 +957,6 @@ struct let_stopped_sender {
     template<class R>
     constexpr auto connect(R&& r) const {
         using next_sender = decltype(invoke(declval<F&>()));
-        static_assert(detail::sender_completes_inline<S>::value &&
-                          detail::sender_completes_inline<next_sender>::value,
-                      "let_stopped currently requires inline source and continuation senders");
         return execution::connect(sender, detail::let_stopped_receiver<F, remove_cvref_t<R>>{
                                               std::forward<R>(r), function});
     }
@@ -1050,8 +1109,7 @@ struct stop_when_sender {
                 execution::set_stopped(std::move(receiver));
                 return;
             }
-            auto op = execution::connect(std::move(sender), std::move(receiver));
-            execution::start(op);
+            detail::start_owned(std::move(sender), std::move(receiver));
         }
         public:
         detail::operation_pin pin_{};
@@ -1059,8 +1117,6 @@ struct stop_when_sender {
 
     template<class R>
     constexpr operation<remove_cvref_t<R>> connect(R&& r) const {
-        static_assert(detail::sender_completes_inline<S>::value,
-                      "stop_when currently requires an inline sender");
         return operation<remove_cvref_t<R>>{std::forward<R>(r), sender, token};
     }
 };
