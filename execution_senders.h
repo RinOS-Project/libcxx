@@ -565,6 +565,107 @@ constexpr let_value_sender<remove_cvref_t<S>, remove_cvref_t<F>> let_value(S&& s
     return {std::forward<S>(s), std::forward<F>(f)};
 }
 
+/* ------------------------------------------------------------------ */
+/* let_error and let_stopped                                           */
+/* ------------------------------------------------------------------ */
+
+namespace detail {
+
+template<class F, class R>
+struct let_error_receiver {
+    R receiver;
+    F function;
+
+    template<class... Vs>
+    constexpr void set_value(Vs&&... vs) && {
+        execution::set_value(std::move(receiver), std::forward<Vs>(vs)...);
+    }
+
+    template<class E>
+    constexpr void set_error(E&& e) && {
+        auto next = invoke(function, std::forward<E>(e));
+        auto op = execution::connect(std::move(next), std::move(receiver));
+        execution::start(op);
+    }
+
+    constexpr void set_stopped() && {
+        execution::set_stopped(std::move(receiver));
+    }
+};
+
+template<class F, class R>
+struct let_stopped_receiver {
+    R receiver;
+    F function;
+
+    template<class... Vs>
+    constexpr void set_value(Vs&&... vs) && {
+        execution::set_value(std::move(receiver), std::forward<Vs>(vs)...);
+    }
+
+    template<class E>
+    constexpr void set_error(E&& e) && {
+        execution::set_error(std::move(receiver), std::forward<E>(e));
+    }
+
+    constexpr void set_stopped() && {
+        auto next = invoke(function);
+        auto op = execution::connect(std::move(next), std::move(receiver));
+        execution::start(op);
+    }
+};
+
+template<class SV, class Next>
+struct let_completion_value {
+    using type = conditional_t<is_void_v<SV>, typename Next::sync_value_type, SV>;
+};
+
+} /* namespace detail */
+
+/* let_error: the callback receives the error and supplies the continuation.
+ * The sender's value type is unchanged, and the callback's value is what the
+ * outer receiver sees. */
+template<class S, class F>
+struct let_error_sender {
+    using sync_value_type = typename detail::let_completion_value<typename S::sync_value_type,
+        decltype(invoke(declval<F&>(), declval<exception_ptr>()))>::type;
+
+    S sender;
+    F function;
+
+    template<class R>
+    constexpr auto connect(R&& r) const {
+        return execution::connect(sender, detail::let_error_receiver<F, remove_cvref_t<R>>{
+                                              std::forward<R>(r), function});
+    }
+};
+
+template<class S, class F>
+constexpr let_error_sender<remove_cvref_t<S>, remove_cvref_t<F>> let_error(S&& s, F&& f) {
+    return {std::forward<S>(s), std::forward<F>(f)};
+}
+
+/* let_stopped: the callback runs on stop and supplies the continuation. */
+template<class S, class F>
+struct let_stopped_sender {
+    using sync_value_type = typename detail::let_completion_value<typename S::sync_value_type,
+        decltype(invoke(declval<F&>()))>::type;
+
+    S sender;
+    F function;
+
+    template<class R>
+    constexpr auto connect(R&& r) const {
+        return execution::connect(sender, detail::let_stopped_receiver<F, remove_cvref_t<R>>{
+                                              std::forward<R>(r), function});
+    }
+};
+
+template<class S, class F>
+constexpr let_stopped_sender<remove_cvref_t<S>, remove_cvref_t<F>> let_stopped(S&& s, F&& f) {
+    return {std::forward<S>(s), std::forward<F>(f)};
+}
+
 } /* namespace execution */
 } /* namespace std */
 
