@@ -37,9 +37,21 @@ using senders_remove_cvref_t = remove_cvref_t<T>;
 
 namespace detail {
 
+/* Receiver completions dispatch to a tag_invoke overload found by ADL when one
+ * exists, and otherwise to the receiver's member function. */
 struct set_value_fn {
     template<class R, class... Vs>
-        requires requires(R&& r, Vs&&... vs) { std::forward<R>(r).set_value(std::forward<Vs>(vs)...); }
+        requires requires(set_value_fn t, R&& r, Vs&&... vs) {
+            tag_invoke(t, std::forward<R>(r), std::forward<Vs>(vs)...);
+        }
+    constexpr void operator()(R&& r, Vs&&... vs) const {
+        tag_invoke(*this, std::forward<R>(r), std::forward<Vs>(vs)...);
+    }
+
+    template<class R, class... Vs>
+        requires(!requires(set_value_fn t, R&& r, Vs&&... vs) {
+                     tag_invoke(t, std::forward<R>(r), std::forward<Vs>(vs)...);
+                 } && requires(R&& r, Vs&&... vs) { std::forward<R>(r).set_value(std::forward<Vs>(vs)...); })
     constexpr void operator()(R&& r, Vs&&... vs) const {
         std::forward<R>(r).set_value(std::forward<Vs>(vs)...);
     }
@@ -47,7 +59,17 @@ struct set_value_fn {
 
 struct set_error_fn {
     template<class R, class E>
-        requires requires(R&& r, E&& e) { std::forward<R>(r).set_error(std::forward<E>(e)); }
+        requires requires(set_error_fn t, R&& r, E&& e) {
+            tag_invoke(t, std::forward<R>(r), std::forward<E>(e));
+        }
+    constexpr void operator()(R&& r, E&& e) const {
+        tag_invoke(*this, std::forward<R>(r), std::forward<E>(e));
+    }
+
+    template<class R, class E>
+        requires(!requires(set_error_fn t, R&& r, E&& e) {
+                     tag_invoke(t, std::forward<R>(r), std::forward<E>(e));
+                 } && requires(R&& r, E&& e) { std::forward<R>(r).set_error(std::forward<E>(e)); })
     constexpr void operator()(R&& r, E&& e) const {
         std::forward<R>(r).set_error(std::forward<E>(e));
     }
@@ -55,7 +77,14 @@ struct set_error_fn {
 
 struct set_stopped_fn {
     template<class R>
-        requires requires(R&& r) { std::forward<R>(r).set_stopped(); }
+        requires requires(set_stopped_fn t, R&& r) { tag_invoke(t, std::forward<R>(r)); }
+    constexpr void operator()(R&& r) const {
+        tag_invoke(*this, std::forward<R>(r));
+    }
+
+    template<class R>
+        requires(!requires(set_stopped_fn t, R&& r) { tag_invoke(t, std::forward<R>(r)); } &&
+                 requires(R&& r) { std::forward<R>(r).set_stopped(); })
     constexpr void operator()(R&& r) const {
         std::forward<R>(r).set_stopped();
     }
