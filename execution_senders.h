@@ -4,8 +4,10 @@
  * This header provides a freestanding subset of std::execution. Sender value
  * metadata uses sync_value_type: a single value type, void, or
  * sender_values<Vs...> for a multi-argument set_value completion. Adaptors
- * that keep temporary operation state accept only explicitly known inline
- * senders; asynchronous operation-state ownership is not implemented here.
+ * keep connected operation states alive across asynchronous completions. Stop
+ * requests propagate through receiver environments, and run_loop provides a
+ * bounded multi-worker queue; the full standard execution surface is not
+ * implemented here.
  */
 
 #ifndef RINCXX_EXECUTION_SENDERS_H
@@ -16,12 +18,12 @@
 
 #if defined(RIN_LIBCXX_CXX23_DIALECT)
 
-#include "deque.h"
 #include "exception.h"
 #include "functional.h"
 #include "memory.h"
 #include "optional.h"
 #include "atomic.h"
+#include "mutex.h"
 #include "tuple.h"
 #include "type_traits.h"
 #include "utility.h"
@@ -65,10 +67,303 @@ struct operation_pin {
 
 namespace detail {
 
-/* Only senders explicitly known to complete from start() may be composed by
- * adaptors whose operation state currently lives on the caller's stack. */
+struct stop_subscription;
+class stop_registration;
+
+struct stop_state {
+    bool requested = false;
+    shared_ptr<stop_state> first{};
+    shared_ptr<stop_state> second{};
+    mutable mutex callbacks_mutex{};
+    shared_ptr<stop_subscription> callbacks{};
+
+    bool stop_requested() const noexcept {
+        bool local_requested;
+        {
+            lock_guard<mutex> lock(callbacks_mutex);
+            local_requested = requested;
+        }
+        return local_requested ||
+               (first != nullptr && first->stop_requested()) ||
+               (second != nullptr && second->stop_requested());
+    }
+
+    bool add_callback(const shared_ptr<stop_subscription>& callback);
+    void remove_callback(const stop_subscription* callback) noexcept;
+    bool request_stop() noexcept;
+};
+
+struct stop_callback_record {
+    function<void()> callback;
+    mutex state_mutex{};
+    bool activated = false;
+    bool requested = false;
+    bool invoked = false;
+
+    explicit stop_callback_record(function<void()> value) : callback(std::move(value)) {}
+
+    void notify() noexcept {
+        bool invoke;
+        {
+            lock_guard<mutex> lock(state_mutex);
+            requested = true;
+            invoke = activated && !invoked;
+            invoked = invoked || invoke;
+        }
+        if (invoke) callback();
+    }
+
+    void activate() noexcept {
+        bool invoke;
+        {
+            lock_guard<mutex> lock(state_mutex);
+            activated = true;
+            invoke = requested && !invoked;
+            invoked = invoked || invoke;
+        }
+        if (invoke) callback();
+    }
+
+    void disable() noexcept {
+        lock_guard<mutex> lock(state_mutex);
+        invoked = true;
+    }
+};
+
+struct stop_subscription {
+    weak_ptr<stop_state> state;
+    shared_ptr<stop_callback_record> record;
+    shared_ptr<stop_subscription> state_next{};
+    shared_ptr<stop_subscription> registration_next{};
+};
+
+inline bool stop_state::add_callback(const shared_ptr<stop_subscription>& callback) {
+    lock_guard<mutex> lock(callbacks_mutex);
+    if (requested) return true;
+    callback->state_next = callbacks;
+    callbacks = callback;
+    return false;
+}
+
+inline void stop_state::remove_callback(const stop_subscription* callback) noexcept {
+    lock_guard<mutex> lock(callbacks_mutex);
+    shared_ptr<stop_subscription>* link = &callbacks;
+    while (*link != nullptr) {
+        if (link->get() == callback) {
+            auto removed = std::move(*link);
+            *link = std::move(removed->state_next);
+            break;
+        }
+        link = &(*link)->state_next;
+    }
+}
+
+inline bool stop_state::request_stop() noexcept {
+    shared_ptr<stop_subscription> pending;
+    {
+        lock_guard<mutex> lock(callbacks_mutex);
+        if (requested) return false;
+        requested = true;
+        pending = std::move(callbacks);
+    }
+
+    while (pending != nullptr) {
+        auto current = std::move(pending);
+        pending = std::move(current->state_next);
+        current->record->notify();
+    }
+    return true;
+}
+
+struct empty_env {};
+
+} /* namespace detail */
+
+class stop_token;
 template<class S>
-struct sender_completes_inline : false_type {};
+struct stop_when_sender;
+
+class stop_source {
+public:
+    stop_source() : state_(make_shared<detail::stop_state>()) {}
+    stop_source(const stop_source&) noexcept = default;
+    stop_source(stop_source&&) noexcept = default;
+    stop_source& operator=(const stop_source&) noexcept = default;
+    stop_source& operator=(stop_source&&) noexcept = default;
+
+    bool request_stop() const noexcept {
+        return state_ != nullptr && state_->request_stop();
+    }
+
+    bool stop_requested() const noexcept {
+        return state_ != nullptr && state_->stop_requested();
+    }
+
+private:
+    shared_ptr<detail::stop_state> state_;
+    friend class ::std::execution::stop_token;
+};
+
+class stop_token {
+public:
+    stop_token() noexcept = default;
+    explicit stop_token(const stop_source& source) noexcept : state_(source.state_) {}
+
+    static stop_token combine(const stop_token& local, const stop_token& inherited) {
+        if (local.state_ == nullptr) return inherited;
+        if (inherited.state_ == nullptr || local.state_ == inherited.state_) return local;
+        auto combined = make_shared<detail::stop_state>();
+        combined->first = local.state_;
+        combined->second = inherited.state_;
+        return stop_token(std::move(combined));
+    }
+
+    bool stop_requested() const noexcept {
+        return state_ != nullptr && state_->stop_requested();
+    }
+
+private:
+    detail::stop_registration register_callback(function<void()> callback) const;
+
+    explicit stop_token(shared_ptr<detail::stop_state> state) noexcept
+        : state_(std::move(state)) {}
+
+    shared_ptr<detail::stop_state> state_;
+    friend struct stop_env;
+    template<class>
+    friend struct stop_when_sender;
+};
+
+namespace detail {
+
+class stop_registration {
+public:
+    stop_registration() noexcept = default;
+    stop_registration(const stop_registration&) = delete;
+    stop_registration& operator=(const stop_registration&) = delete;
+    stop_registration(stop_registration&& other) noexcept
+        : record_(std::move(other.record_)), subscriptions_(std::move(other.subscriptions_)) {}
+
+    stop_registration& operator=(stop_registration&& other) noexcept {
+        if (this == &other) return *this;
+        reset();
+        record_ = std::move(other.record_);
+        subscriptions_ = std::move(other.subscriptions_);
+        return *this;
+    }
+
+    ~stop_registration() { reset(); }
+
+    void activate() noexcept {
+        if (record_ != nullptr) record_->activate();
+    }
+
+    void reset() noexcept {
+        if (record_ == nullptr) return;
+        record_->disable();
+        auto current = std::move(subscriptions_);
+        while (current != nullptr) {
+            auto next = std::move(current->registration_next);
+            if (auto state = current->state.lock()) state->remove_callback(current.get());
+            current = std::move(next);
+        }
+        record_.reset();
+    }
+
+private:
+    shared_ptr<stop_callback_record> record_{};
+    shared_ptr<stop_subscription> subscriptions_{};
+
+    friend class ::std::execution::stop_token;
+};
+
+inline void subscribe_stop_state(const shared_ptr<stop_state>& state,
+                                 const shared_ptr<stop_callback_record>& record,
+                                 shared_ptr<stop_subscription>& subscriptions) {
+    if (state->first != nullptr || state->second != nullptr) {
+        if (state->first != nullptr) subscribe_stop_state(state->first, record, subscriptions);
+        if (state->second != nullptr) subscribe_stop_state(state->second, record, subscriptions);
+        return;
+    }
+
+    auto subscription = make_shared<stop_subscription>();
+    subscription->state = state;
+    subscription->record = record;
+    subscription->registration_next = std::move(subscriptions);
+    subscriptions = subscription;
+    if (state->add_callback(subscription)) record->notify();
+}
+
+} /* namespace detail */
+
+inline detail::stop_registration stop_token::register_callback(
+    function<void()> callback) const {
+    detail::stop_registration registration;
+    if (state_ == nullptr) return registration;
+    registration.record_ = make_shared<detail::stop_callback_record>(std::move(callback));
+    detail::subscribe_stop_state(state_, registration.record_, registration.subscriptions_);
+    return registration;
+}
+
+struct stop_env {
+    stop_token token_;
+
+    explicit stop_env(stop_token token) noexcept : token_(std::move(token)) {}
+
+    stop_env(stop_token local, stop_token inherited)
+        : token_(stop_token::combine(local, inherited)) {}
+
+    stop_token get_stop_token() const noexcept { return token_; }
+};
+
+namespace detail {
+
+struct get_env_fn {
+    template<class R>
+        requires requires(get_env_fn cpo, const R& receiver) { tag_invoke(cpo, receiver); }
+    auto operator()(const R& receiver) const noexcept(noexcept(tag_invoke(*this, receiver))) {
+        return tag_invoke(*this, receiver);
+    }
+
+    template<class R>
+        requires(!requires(get_env_fn cpo, const R& receiver) { tag_invoke(cpo, receiver); } &&
+                 requires(const R& receiver) { receiver.get_env(); })
+    auto operator()(const R& receiver) const noexcept(noexcept(receiver.get_env())) {
+        return receiver.get_env();
+    }
+
+    template<class R>
+        requires(!requires(get_env_fn cpo, const R& receiver) { tag_invoke(cpo, receiver); } &&
+                 !requires(const R& receiver) { receiver.get_env(); })
+    detail::empty_env operator()(const R&) const noexcept { return {}; }
+};
+
+struct get_stop_token_fn {
+    template<class Env>
+        requires requires(get_stop_token_fn cpo, const Env& env) { tag_invoke(cpo, env); }
+    auto operator()(const Env& env) const noexcept(noexcept(tag_invoke(*this, env))) {
+        return tag_invoke(*this, env);
+    }
+
+    template<class Env>
+        requires(!requires(get_stop_token_fn cpo, const Env& env) { tag_invoke(cpo, env); } &&
+                 requires(const Env& env) { env.get_stop_token(); })
+    auto operator()(const Env& env) const noexcept(noexcept(env.get_stop_token())) {
+        return env.get_stop_token();
+    }
+
+    template<class Env>
+        requires(!requires(get_stop_token_fn cpo, const Env& env) { tag_invoke(cpo, env); } &&
+                 !requires(const Env& env) { env.get_stop_token(); })
+    stop_token operator()(const Env&) const noexcept { return {}; }
+};
+
+} /* namespace detail */
+
+inline constexpr detail::get_env_fn get_env{};
+inline constexpr detail::get_stop_token_fn get_stop_token{};
+
+namespace detail {
 
 template<class Pack>
 struct value_shape_of;
@@ -304,6 +599,10 @@ struct then_receiver {
     R receiver;
     F function;
 
+    auto get_env() const noexcept(noexcept(execution::get_env(receiver))) {
+        return execution::get_env(receiver);
+    }
+
     template<class... Vs>
     constexpr void set_value(Vs&&... vs) && {
         if constexpr (is_void_v<decltype(invoke(function, std::forward<Vs>(vs)...))>) {
@@ -418,27 +717,92 @@ auto sync_wait(S&& s) {
 /* run_loop                                                            */
 /* ------------------------------------------------------------------ */
 
+struct run_loop_error {
+    enum class reason : unsigned char { queue_full } cause;
+};
+
+namespace detail {
+
+template<class R>
+struct run_loop_completion {
+    mutex completion_mutex{};
+    bool completed = false;
+    R receiver;
+
+    explicit run_loop_completion(R value) : receiver(std::move(value)) {}
+
+    void complete_value() {
+        optional<R> delivery;
+        {
+            lock_guard<mutex> lock(completion_mutex);
+            if (completed) return;
+            completed = true;
+            delivery.emplace(std::move(receiver));
+        }
+        execution::set_value(std::move(*delivery));
+    }
+
+    void complete_stopped() {
+        optional<R> delivery;
+        {
+            lock_guard<mutex> lock(completion_mutex);
+            if (completed) return;
+            completed = true;
+            delivery.emplace(std::move(receiver));
+        }
+        execution::set_stopped(std::move(*delivery));
+    }
+
+    void complete_error(run_loop_error error) {
+        optional<R> delivery;
+        {
+            lock_guard<mutex> lock(completion_mutex);
+            if (completed) return;
+            completed = true;
+            delivery.emplace(std::move(receiver));
+        }
+        execution::set_error(std::move(*delivery), error);
+    }
+};
+
+} /* namespace detail */
+
 class run_loop {
 public:
+    static constexpr size_t queue_capacity = 256;
+
+    struct task {
+        function<void()> complete;
+        function<void()> cancel;
+        function<void()> fail;
+        stop_token token;
+    };
+
     class scheduler {
     public:
         constexpr explicit scheduler(run_loop* loop) noexcept : loop_(loop) {}
 
-        /* The receiver is copied into both completion paths; only one runs. */
+        /* A single shared receiver state selects exactly one terminal path. */
         template<class R>
         struct operation {
             R receiver;
             run_loop* loop;
 
-            constexpr void start() noexcept {
-                R complete_copy = receiver;
+            void start() noexcept {
+                const auto token = execution::get_stop_token(execution::get_env(receiver));
+                auto completion = make_shared<detail::run_loop_completion<R>>(
+                    std::move(receiver));
                 loop->enqueue(task{
-                    [r = std::move(complete_copy)]() mutable {
-                        execution::set_value(std::move(r));
+                    [completion] {
+                        completion->complete_value();
                     },
-                    [r = receiver]() mutable {
-                        execution::set_stopped(std::move(r));
-                    }});
+                    [completion] {
+                        completion->complete_stopped();
+                    },
+                    [completion] {
+                        completion->complete_error(
+                            run_loop_error{run_loop_error::reason::queue_full});
+                    }, token});
             }
             public:
             detail::operation_pin pin_{};
@@ -464,33 +828,65 @@ public:
         run_loop* loop_;
     };
 
-    /* A queued unit of work and its cancellation path. */
-    struct task {
-        function<void()> complete;
-        function<void()> cancel;
-    };
-
-    run_loop() = default;
+    run_loop() : queue_(new task[queue_capacity]) {}
     run_loop(const run_loop&) = delete;
     run_loop& operator=(const run_loop&) = delete;
+    ~run_loop() {
+        request_stop();
+        (void)pthread_cond_destroy(&worker_condition_);
+        (void)pthread_mutex_destroy(&worker_wait_mutex_);
+    }
 
     scheduler get_scheduler() noexcept { return scheduler(this); }
 
-    /* Requests stop: queued work completes with set_stopped, and later
-     * schedules are cancelled as soon as they are started. */
-    void request_stop() noexcept { stop_requested_ = true; }
-    bool stop_requested() const noexcept { return stop_requested_ || external_stop_requested(); }
+    /* Closes admission and completes every queued task as stopped. Tasks that
+     * have already been removed by a worker observe the same closed flag. */
+    void request_stop() noexcept {
+        {
+            lock_guard<mutex> lock(queue_mutex_);
+            stop_requested_ = true;
+        }
+        notify_workers(true);
+        for (;;) {
+            task next;
+            {
+                lock_guard<mutex> lock(queue_mutex_);
+                if (queue_size_ == 0) break;
+                next = std::move(queue_[queue_head_]);
+                queue_[queue_head_] = task{};
+                queue_head_ = (queue_head_ + 1) % queue_capacity;
+                --queue_size_;
+            }
+            next.cancel();
+        }
+    }
 
-    /* Binds an external stop predicate (for example a stop token's stop_requested).
-     * Queued work is cancelled once the predicate reports a stop. */
+    bool stop_requested() const {
+        bool closed;
+        {
+            lock_guard<mutex> lock(queue_mutex_);
+            closed = stop_requested_;
+        }
+        return closed || external_stop_requested();
+    }
+
+    /* Bind before publishing the loop to workers. A bound external predicate
+     * is checked when work is consumed; call request_stop() to wake idle workers. */
     void bind_stop(function<bool()> predicate) { external_stop_ = std::move(predicate); }
 
-    /* Runs queued work until the queue is empty. */
+    /* Any number of workers may drain the bounded queue concurrently. */
     void run() {
-        while (!queue_.empty()) {
-            task next = std::move(queue_.front());
-            queue_.pop_front();
-            if (stop_requested()) {
+        for (;;) {
+            task next;
+            {
+                lock_guard<mutex> lock(queue_mutex_);
+                if (queue_size_ == 0) return;
+                next = std::move(queue_[queue_head_]);
+                queue_[queue_head_] = task{};
+                queue_head_ = (queue_head_ + 1) % queue_capacity;
+                --queue_size_;
+            }
+            if (stop_requested() || next.token.stop_requested()) {
                 next.cancel();
             } else {
                 next.complete();
@@ -498,22 +894,112 @@ public:
         }
     }
 
+    /* Blocks a worker until work arrives or the loop is stopped. Shutdown
+     * wakes all workers; each returns after the pending queue has been drained.
+     * Join every worker before destroying the loop. */
+    void run_worker() {
+        lock_worker_wait();
+        for (;;) {
+            task next;
+            bool has_task = false;
+            bool should_exit = false;
+            {
+                lock_guard<mutex> lock(queue_mutex_);
+                if (queue_size_ != 0) {
+                    next = std::move(queue_[queue_head_]);
+                    queue_[queue_head_] = task{};
+                    queue_head_ = (queue_head_ + 1) % queue_capacity;
+                    --queue_size_;
+                    has_task = true;
+                } else {
+                    should_exit = stop_requested_;
+                }
+            }
+            if (should_exit) {
+                unlock_worker_wait();
+                return;
+            }
+            if (!has_task) {
+                const int result = pthread_cond_wait(
+                    &worker_condition_, &worker_wait_mutex_);
+                if (result != 0) {
+                    unlock_worker_wait();
+                    rin_panic("execution run_loop worker wait failed");
+                }
+                continue;
+            }
+
+            unlock_worker_wait();
+            if (stop_requested() || next.token.stop_requested()) {
+                next.cancel();
+            } else {
+                next.complete();
+            }
+            lock_worker_wait();
+        }
+    }
+
 private:
     void enqueue(task t) {
-        if (stop_requested()) {
+        if (stop_requested() || t.token.stop_requested()) {
             t.cancel();
             return;
         }
-        queue_.push_back(std::move(t));
+
+        bool closed = false;
+        bool full = false;
+        bool accepted = false;
+        {
+            lock_guard<mutex> lock(queue_mutex_);
+            if (stop_requested_ || t.token.stop_requested()) {
+                closed = true;
+            } else if (queue_size_ == queue_capacity) {
+                full = true;
+            } else {
+                queue_[queue_tail_] = std::move(t);
+                queue_tail_ = (queue_tail_ + 1) % queue_capacity;
+                ++queue_size_;
+                accepted = true;
+            }
+        }
+
+        if (closed) t.cancel();
+        else if (full) t.fail();
+        else if (accepted) notify_workers(false);
     }
 
     bool external_stop_requested() const {
         return external_stop_ && external_stop_();
     }
 
+    void lock_worker_wait() noexcept {
+        if (pthread_mutex_lock(&worker_wait_mutex_) != 0)
+            rin_panic("execution run_loop worker mutex lock failed");
+    }
+
+    void unlock_worker_wait() noexcept {
+        if (pthread_mutex_unlock(&worker_wait_mutex_) != 0)
+            rin_panic("execution run_loop worker mutex unlock failed");
+    }
+
+    void notify_workers(bool all) noexcept {
+        lock_worker_wait();
+        const int result = all
+            ? pthread_cond_broadcast(&worker_condition_)
+            : pthread_cond_signal(&worker_condition_);
+        unlock_worker_wait();
+        if (result != 0) rin_panic("execution run_loop worker notify failed");
+    }
+
     bool stop_requested_ = false;
     function<bool()> external_stop_{};
-    deque<task> queue_;
+    mutable mutex queue_mutex_{};
+    pthread_mutex_t worker_wait_mutex_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t worker_condition_ = PTHREAD_COND_INITIALIZER;
+    unique_ptr<task[]> queue_;
+    size_t queue_head_ = 0;
+    size_t queue_tail_ = 0;
+    size_t queue_size_ = 0;
 };
 
 /* ------------------------------------------------------------------ */
@@ -607,36 +1093,80 @@ private:
     }
 };
 
-/* Shared state is local because this subset accepts only senders proven to
- * complete inline.  Multi-value children are flattened into one set_value. */
+template<class R>
+struct when_all_error_base {
+    virtual ~when_all_error_base() = default;
+    virtual void complete(R&& receiver) = 0;
+};
+
+template<class R, class E>
+struct when_all_error_model final : when_all_error_base<R> {
+    E error;
+
+    explicit when_all_error_model(E&& value) : error(std::move(value)) {}
+
+    void complete(R&& receiver) override {
+        execution::set_error(std::move(receiver), std::move(error));
+    }
+};
+
+/* Each child contributes zero, one, or several values. Completion is deferred
+ * until every child operation has completed so the parent operation state can
+ * safely own all child operation states through terminal delivery. */
 template<class R, class... ChildValues>
 struct when_all_state {
+    stop_token inherited_stop;
     R receiver;
     tuple<when_all_slot<ChildValues>...> slots{};
+    stop_source stop{};
+    mutex state_mutex{};
     size_t remaining = sizeof...(ChildValues);
-    bool finished = false;
+    bool stopped = false;
+    unique_ptr<when_all_error_base<R>> first_error{};
+
+    explicit when_all_state(R value)
+        : inherited_stop(execution::get_stop_token(execution::get_env(value))),
+          receiver(std::move(value)) {}
 
     template<size_t I, class... Vs>
-    constexpr void complete_value(Vs&&... vs) {
-        if (finished) return;
-        get<I>(slots).store(std::forward<Vs>(vs)...);
-        if (--remaining == 0) {
-            finished = true;
-            deliver(make_index_sequence<sizeof...(ChildValues)>());
+    void complete_value(Vs&&... vs) {
+        bool last;
+        {
+            lock_guard<mutex> lock(state_mutex);
+            get<I>(slots).store(std::forward<Vs>(vs)...);
+            last = --remaining == 0;
         }
+        if (last) finish();
     }
 
     template<class E>
-    constexpr void complete_error(E&& e) {
-        if (finished) return;
-        finished = true;
-        execution::set_error(std::move(receiver), std::forward<E>(e));
+    void complete_error(E&& e) {
+        using error_type = remove_cvref_t<E>;
+        auto candidate = make_unique<when_all_error_model<R, error_type>>(
+            error_type(std::forward<E>(e)));
+        bool last;
+        {
+            lock_guard<mutex> lock(state_mutex);
+            if (!first_error) first_error = std::move(candidate);
+            last = --remaining == 0;
+        }
+        stop.request_stop();
+        if (last) finish();
     }
 
-    constexpr void complete_stopped() {
-        if (finished) return;
-        finished = true;
-        execution::set_stopped(std::move(receiver));
+    void complete_stopped() {
+        bool last;
+        {
+            lock_guard<mutex> lock(state_mutex);
+            stopped = true;
+            last = --remaining == 0;
+        }
+        stop.request_stop();
+        if (last) finish();
+    }
+
+    void complete_empty() {
+        execution::set_value(std::move(receiver));
     }
 
     template<size_t I>
@@ -645,37 +1175,112 @@ struct when_all_state {
     }
 
     template<size_t... I>
-    constexpr void deliver(index_sequence<I...>) {
+    void deliver(index_sequence<I...>) {
         auto args = tuple_cat(contribution<I>()...);
         apply([this](auto&&... xs) {
             execution::set_value(std::move(receiver), std::forward<decltype(xs)>(xs)...);
         }, std::move(args));
+    }
+
+private:
+    void finish() {
+        unique_ptr<when_all_error_base<R>> error;
+        bool was_stopped;
+        {
+            lock_guard<mutex> lock(state_mutex);
+            error = std::move(first_error);
+            was_stopped = stopped;
+        }
+        if (error) {
+            error->complete(std::move(receiver));
+        } else if (was_stopped) {
+            execution::set_stopped(std::move(receiver));
+        } else {
+            deliver(make_index_sequence<sizeof...(ChildValues)>());
+        }
     }
 };
 
 template<class State, size_t I>
 struct when_all_child_receiver {
     std::shared_ptr<State> state;
+    stop_token token;
+
+    explicit when_all_child_receiver(std::shared_ptr<State> value)
+        : state(std::move(value)),
+          token(stop_token::combine(stop_token{state->stop}, state->inherited_stop)) {}
+
+    stop_env get_env() const noexcept { return stop_env{token}; }
 
     template<class... Vs>
-    constexpr void set_value(Vs&&... vs) && {
-        state->template complete_value<I>(std::forward<Vs>(vs)...);
+    void set_value(Vs&&... vs) && {
+        auto keep = state;
+        keep->template complete_value<I>(std::forward<Vs>(vs)...);
     }
 
     template<class E>
-    constexpr void set_error(E&& e) && {
-        state->complete_error(std::forward<E>(e));
+    void set_error(E&& e) && {
+        auto keep = state;
+        keep->complete_error(std::forward<E>(e));
     }
 
-    constexpr void set_stopped() && {
-        state->complete_stopped();
+    void set_stopped() && {
+        auto keep = state;
+        keep->complete_stopped();
+    }
+};
+
+struct when_all_child_op_base {
+    virtual ~when_all_child_op_base() = default;
+    virtual void start() = 0;
+};
+
+template<class Op>
+struct when_all_child_op_model final : when_all_child_op_base {
+    Op operation;
+
+    template<class Factory>
+    explicit when_all_child_op_model(Factory&& make) : operation(make()) {}
+
+    void start() override {
+        execution::start(operation);
+    }
+};
+
+template<class S, class R>
+unique_ptr<when_all_child_op_base> connect_when_all_child(S&& sender, R&& receiver) {
+    auto connect_operation = [&]() {
+        return execution::connect(std::forward<S>(sender), std::forward<R>(receiver));
+    };
+    using operation_type = decltype(connect_operation());
+    return make_unique<when_all_child_op_model<operation_type>>(connect_operation);
+}
+
+template<class State, class Children, class Sequence>
+struct when_all_child_ops;
+
+template<class State, class... Senders, size_t... I>
+struct when_all_child_ops<State, tuple<Senders...>, index_sequence<I...>> {
+    template<size_t>
+    using child_op_slot = unique_ptr<when_all_child_op_base>;
+
+    using type = tuple<child_op_slot<I>...>;
+
+    static type connect(tuple<Senders...>& children,
+                        const shared_ptr<State>& state) {
+        return type{connect_when_all_child(
+            get<I>(children), when_all_child_receiver<State, I>{state})...};
+    }
+
+    static void start(type& operations) {
+        (get<I>(operations)->start(), ...);
     }
 };
 
 } /* namespace detail */
 
-/* when_all: completes with one set_value carrying all child value arguments, or
- * with the first error or stop. Children are started in order from start(). */
+/* when_all: completes after all child operations finish, carrying all value
+ * arguments unless any child completes with an error or stop. */
 template<class... Senders>
 struct when_all_sender {
     using sync_value_type = typename detail::value_shape_of<detail::when_all_values_t<Senders...>>::type;
@@ -685,40 +1290,30 @@ struct when_all_sender {
     template<class R>
     struct operation {
         using state_type = detail::when_all_state<R, typename Senders::sync_value_type...>;
+        using children_type = tuple<Senders...>;
+        using child_ops_builder = detail::when_all_child_ops<
+            state_type, children_type, make_index_sequence<sizeof...(Senders)>>;
 
-        R receiver;
-        tuple<Senders...> children;
+        shared_ptr<state_type> state;
+        typename child_ops_builder::type child_operations;
+        detail::operation_pin pin_{};
 
-        constexpr void start() noexcept {
-            /* Shared ownership: children may complete after start() returns. */
-            auto state = std::make_shared<state_type>(std::move(receiver));
+        operation(R receiver, children_type children)
+            : state(make_shared<state_type>(std::move(receiver))),
+              child_operations(child_ops_builder::connect(children, state)) {}
+
+        void start() noexcept {
             if constexpr (sizeof...(Senders) == 0) {
-                state->finished = true;
-                execution::set_value(std::move(state->receiver));
+                state->complete_empty();
             } else {
-                start_all(state, make_index_sequence<sizeof...(Senders)>());
+                child_ops_builder::start(child_operations);
             }
         }
-
-    private:
-        template<size_t... I>
-        constexpr void start_all(const std::shared_ptr<state_type>& state, index_sequence<I...>) {
-            (run_child<I>(state), ...);
-        }
-
-        template<size_t I>
-        constexpr void run_child(const std::shared_ptr<state_type>& state) {
-            auto op = execution::connect(get<I>(children),
-                                         detail::when_all_child_receiver<state_type, I>{state});
-            execution::start(op);
-        }
-        public:
-        detail::operation_pin pin_{};
     };
 
     template<class R>
-    constexpr operation<remove_cvref_t<R>> connect(R&& r) const {
-        return operation<remove_cvref_t<R>>{std::forward<R>(r), children};
+    operation<remove_cvref_t<R>> connect(R&& r) const {
+        return operation<remove_cvref_t<R>>(std::forward<R>(r), children);
     }
 };
 
@@ -756,6 +1351,22 @@ struct owned_op_model final : owned_op_base {
 
 struct owned_op_box {
     unique_ptr<owned_op_base> op;
+    atomic<unsigned> lifecycle{0u};
+
+    static constexpr unsigned starting = 1u;
+    static constexpr unsigned completed = 2u;
+
+    void start() {
+        lifecycle.fetch_or(starting, memory_order_acq_rel);
+        op->start();
+        const unsigned previous = lifecycle.fetch_and(~starting, memory_order_acq_rel);
+        if ((previous & completed) != 0u) op.reset();
+    }
+
+    void complete() {
+        const unsigned previous = lifecycle.fetch_or(completed, memory_order_acq_rel);
+        if ((previous & starting) == 0u) op.reset();
+    }
 };
 
 /* Forwards completions and releases the box at completion, which breaks the
@@ -765,21 +1376,28 @@ struct owned_receiver {
     R receiver;
     shared_ptr<owned_op_box> box;
 
+    auto get_env() const noexcept(noexcept(execution::get_env(receiver))) {
+        return execution::get_env(receiver);
+    }
+
     template<class... Vs>
     constexpr void set_value(Vs&&... vs) && {
         auto keep = std::move(box);
         execution::set_value(std::move(receiver), std::forward<Vs>(vs)...);
+        keep->complete();
     }
 
     template<class E>
     constexpr void set_error(E&& e) && {
         auto keep = std::move(box);
         execution::set_error(std::move(receiver), std::forward<E>(e));
+        keep->complete();
     }
 
     constexpr void set_stopped() && {
         auto keep = std::move(box);
         execution::set_stopped(std::move(receiver));
+        keep->complete();
     }
 };
 
@@ -793,7 +1411,7 @@ void start_owned(S&& s, R&& r) {
     };
     using Op = decltype(connect_owned());
     box->op = make_unique<owned_op_model<Op>>(connect_owned);
-    box->op->start();
+    box->start();
 }
 
 } /* namespace detail */
@@ -805,13 +1423,16 @@ void start_owned(S&& s, R&& r) {
 namespace detail {
 
 /* The sender returned by the callback is connected and started from inside
- * set_value.  The current operation-state model therefore requires that
- * continuation to complete inline; asynchronous continuation ownership remains
- * outside this subset. */
+ * set_value.  Its operation is heap-owned until a value, error, or stopped
+ * completion releases that ownership. */
 template<class F, class R>
 struct let_value_receiver {
     R receiver;
     F function;
+
+    auto get_env() const noexcept(noexcept(execution::get_env(receiver))) {
+        return execution::get_env(receiver);
+    }
 
     template<class... Vs>
     constexpr void set_value(Vs&&... vs) && {
@@ -855,7 +1476,6 @@ struct let_value_sender {
 
     template<class R>
     constexpr auto connect(R&& r) const {
-        using next_sender = typename detail::let_value_result<typename S::sync_value_type, F>::type;
         return execution::connect(sender, detail::let_value_receiver<F, remove_cvref_t<R>>{
                                               std::forward<R>(r), function});
     }
@@ -877,6 +1497,10 @@ struct let_error_receiver {
     R receiver;
     F function;
 
+    auto get_env() const noexcept(noexcept(execution::get_env(receiver))) {
+        return execution::get_env(receiver);
+    }
+
     template<class... Vs>
     constexpr void set_value(Vs&&... vs) && {
         execution::set_value(std::move(receiver), std::forward<Vs>(vs)...);
@@ -897,6 +1521,10 @@ template<class F, class R>
 struct let_stopped_receiver {
     R receiver;
     F function;
+
+    auto get_env() const noexcept(noexcept(execution::get_env(receiver))) {
+        return execution::get_env(receiver);
+    }
 
     template<class... Vs>
     constexpr void set_value(Vs&&... vs) && {
@@ -934,7 +1562,6 @@ struct let_error_sender {
 
     template<class R>
     constexpr auto connect(R&& r) const {
-        using next_sender = decltype(invoke(declval<F&>(), declval<exception_ptr>()));
         return execution::connect(sender, detail::let_error_receiver<F, remove_cvref_t<R>>{
                                               std::forward<R>(r), function});
     }
@@ -956,7 +1583,6 @@ struct let_stopped_sender {
 
     template<class R>
     constexpr auto connect(R&& r) const {
-        using next_sender = decltype(invoke(declval<F&>()));
         return execution::connect(sender, detail::let_stopped_receiver<F, remove_cvref_t<R>>{
                                               std::forward<R>(r), function});
     }
@@ -981,6 +1607,10 @@ struct bulk_receiver {
     R receiver;
     Shape shape;
     F function;
+
+    auto get_env() const noexcept(noexcept(execution::get_env(receiver))) {
+        return execution::get_env(receiver);
+    }
 
     template<class... Vs>
     constexpr void set_value(Vs&&... vs) && {
@@ -1028,62 +1658,81 @@ constexpr bulk_sender<remove_cvref_t<S>, Shape, remove_cvref_t<F>> bulk(S&& s, S
 
 namespace detail {
 
-struct stop_state {
-    atomic<bool> requested{false};
-};
+template<class R>
+struct stop_when_state {
+    mutex completion_mutex{};
+    bool completed = false;
+    R receiver;
+    stop_source local_stop{};
 
-} /* namespace detail */
+    explicit stop_when_state(R value) : receiver(std::move(value)) {}
 
-/* stop_source owns the shared request state; stop_token observes it.  The
- * source must outlive every token and every operation that holds one. */
-class stop_source {
-public:
-    constexpr stop_source() noexcept = default;
-    stop_source(const stop_source&) = delete;
-    stop_source& operator=(const stop_source&) = delete;
-
-    /* Release/acquire: a stop requested on one thread is observed by tokens on others. */
-    void request_stop() noexcept { state_.requested.store(true, memory_order_release); }
-    bool stop_requested() const noexcept { return state_.requested.load(memory_order_acquire); }
-
-    constexpr const detail::stop_state* state() const noexcept { return &state_; }
-
-private:
-    detail::stop_state state_{};
-};
-
-class stop_token {
-public:
-    constexpr stop_token() noexcept = default;
-    constexpr explicit stop_token(const stop_source& source) noexcept : state_(source.state()) {}
-
-    bool stop_requested() const noexcept {
-        return state_ != nullptr && state_->requested.load(memory_order_acquire);
+    void complete_stopped() {
+        local_stop.request_stop();
+        optional<R> delivery;
+        {
+            lock_guard<mutex> lock(completion_mutex);
+            if (completed) return;
+            completed = true;
+            delivery.emplace(std::move(receiver));
+        }
+        execution::set_stopped(std::move(*delivery));
     }
 
-private:
-    const detail::stop_state* state_ = nullptr;
-};
-
-namespace detail {
-
-template<class R>
-struct stop_when_receiver {
-    R receiver;
-    stop_token token;
-
     template<class... Vs>
-    constexpr void set_value(Vs&&... vs) && {
-        execution::set_value(std::move(receiver), std::forward<Vs>(vs)...);
+    void complete_value(Vs&&... vs) {
+        optional<R> delivery;
+        {
+            lock_guard<mutex> lock(completion_mutex);
+            if (completed) return;
+            completed = true;
+            delivery.emplace(std::move(receiver));
+        }
+        execution::set_value(std::move(*delivery), std::forward<Vs>(vs)...);
     }
 
     template<class E>
-    constexpr void set_error(E&& e) && {
-        execution::set_error(std::move(receiver), std::forward<E>(e));
+    void complete_error(E&& e) {
+        optional<R> delivery;
+        {
+            lock_guard<mutex> lock(completion_mutex);
+            if (completed) return;
+            completed = true;
+            delivery.emplace(std::move(receiver));
+        }
+        execution::set_error(std::move(*delivery), std::forward<E>(e));
     }
 
-    constexpr void set_stopped() && {
-        execution::set_stopped(std::move(receiver));
+    bool is_completed() {
+        lock_guard<mutex> lock(completion_mutex);
+        return completed;
+    }
+};
+
+template<class R>
+struct stop_when_receiver {
+    shared_ptr<stop_when_state<R>> state;
+    stop_token inherited;
+
+    stop_env get_env() const {
+        return stop_env{stop_token{state->local_stop}, inherited};
+    }
+
+    template<class... Vs>
+    void set_value(Vs&&... vs) && {
+        auto keep = state;
+        keep->complete_value(std::forward<Vs>(vs)...);
+    }
+
+    template<class E>
+    void set_error(E&& e) && {
+        auto keep = state;
+        keep->complete_error(std::forward<E>(e));
+    }
+
+    void set_stopped() && {
+        auto keep = state;
+        keep->complete_stopped();
     }
 };
 
@@ -1103,13 +1752,22 @@ struct stop_when_sender {
         R receiver;
         S sender;
         stop_token token;
+        detail::stop_registration cancellation;
 
-        constexpr void start() noexcept {
+        void start() noexcept {
+            auto state = make_shared<detail::stop_when_state<R>>(std::move(receiver));
             if (token.stop_requested()) {
-                execution::set_stopped(std::move(receiver));
+                state->complete_stopped();
                 return;
             }
-            detail::start_owned(std::move(sender), std::move(receiver));
+            cancellation = token.register_callback([state] {
+                state->complete_stopped();
+            });
+            cancellation.activate();
+            if (!state->is_completed()) {
+                detail::start_owned(std::move(sender),
+                                    detail::stop_when_receiver<R>{state, token});
+            }
         }
         public:
         detail::operation_pin pin_{};
@@ -1117,56 +1775,14 @@ struct stop_when_sender {
 
     template<class R>
     constexpr operation<remove_cvref_t<R>> connect(R&& r) const {
-        return operation<remove_cvref_t<R>>{std::forward<R>(r), sender, token};
+        return operation<remove_cvref_t<R>>{std::forward<R>(r), sender, token, {}};
     }
 };
 
 template<class S>
-constexpr stop_when_sender<remove_cvref_t<S>> stop_when(S&& s, stop_token token) {
+stop_when_sender<remove_cvref_t<S>> stop_when(S&& s, stop_token token) {
     return {std::forward<S>(s), token};
 }
-
-namespace detail {
-
-template<class... Vs>
-struct sender_completes_inline<just_sender<Vs...>> : true_type {};
-
-template<class E>
-struct sender_completes_inline<just_error_sender<E>> : true_type {};
-
-template<>
-struct sender_completes_inline<just_stopped_sender> : true_type {};
-
-template<class S, class F>
-struct sender_completes_inline<then_sender<S, F>> : sender_completes_inline<S> {};
-
-template<class S, class F>
-struct sender_completes_inline<let_value_sender<S, F>>
-    : bool_constant<sender_completes_inline<S>::value &&
-                    sender_completes_inline<
-                        typename let_value_result<typename S::sync_value_type, F>::type>::value> {};
-
-template<class S, class F>
-struct sender_completes_inline<let_error_sender<S, F>>
-    : bool_constant<sender_completes_inline<S>::value &&
-                    sender_completes_inline<decltype(invoke(declval<F&>(), declval<exception_ptr>()))>::value> {};
-
-template<class S, class F>
-struct sender_completes_inline<let_stopped_sender<S, F>>
-    : bool_constant<sender_completes_inline<S>::value &&
-                    sender_completes_inline<decltype(invoke(declval<F&>()))>::value> {};
-
-template<class S, class Shape, class F>
-struct sender_completes_inline<bulk_sender<S, Shape, F>> : sender_completes_inline<S> {};
-
-template<class S>
-struct sender_completes_inline<stop_when_sender<S>> : sender_completes_inline<S> {};
-
-template<class... Senders>
-struct sender_completes_inline<when_all_sender<Senders...>>
-    : bool_constant<(sender_completes_inline<Senders>::value && ...)> {};
-
-} /* namespace detail */
 
 /* ------------------------------------------------------------------ */
 /* Completion signatures (P2300 form)                                  */
@@ -1242,6 +1858,13 @@ struct then_value_sig<void> {
 
 template<class S>
 struct sender_completions;
+
+template<>
+struct sender_completions<run_loop::scheduler::sender> {
+    using type = completion_signatures<set_value_t(),
+                                       set_error_t(run_loop_error),
+                                       set_stopped_t()>;
+};
 
 template<class... Vs>
 struct sender_completions<just_sender<Vs...>> {
