@@ -878,6 +878,111 @@ constexpr stop_when_sender<remove_cvref_t<S>> stop_when(S&& s, stop_token token)
     return {std::forward<S>(s), token};
 }
 
+/* ------------------------------------------------------------------ */
+/* Completion signatures (P2300 form)                                  */
+/* ------------------------------------------------------------------ */
+
+/* A completion signature is a function type: set_value_t(Vs...),
+ * set_error_t(E), or set_stopped_t().  completion_signatures lists them.
+ * sender_completions<S>::type gives the list for a sender type S. */
+template<class... Sigs>
+struct completion_signatures {};
+
+using set_value_t = detail::set_value_fn;
+using set_error_t = detail::set_error_fn;
+using set_stopped_t = detail::set_stopped_fn;
+
+namespace detail {
+
+template<class Sig>
+struct sig_is_value : false_type {};
+
+template<class... Vs>
+struct sig_is_value<set_value_t(Vs...)> : true_type {};
+
+template<class Sig, class Sigs>
+struct prepend_sig;
+
+template<class Sig, class... Sigs>
+struct prepend_sig<Sig, completion_signatures<Sigs...>> {
+    using type = completion_signatures<Sig, Sigs...>;
+};
+
+template<class Sigs>
+struct has_value_sig : false_type {};
+
+template<class... Sigs>
+struct has_value_sig<completion_signatures<Sigs...>>
+    : bool_constant<(sig_is_value<Sigs>::value || ...)> {};
+
+template<class Sigs>
+struct non_value_sigs;
+
+template<>
+struct non_value_sigs<completion_signatures<>> {
+    using type = completion_signatures<>;
+};
+
+template<class Head, class... Rest>
+struct non_value_sigs<completion_signatures<Head, Rest...>> {
+    using tail = typename non_value_sigs<completion_signatures<Rest...>>::type;
+    using type = conditional_t<sig_is_value<Head>::value, tail, typename prepend_sig<Head, tail>::type>;
+};
+
+template<class A, class B>
+struct concat_sigs;
+
+template<class... A, class... B>
+struct concat_sigs<completion_signatures<A...>, completion_signatures<B...>> {
+    using type = completion_signatures<A..., B...>;
+};
+
+/* The value signature of a then over a source whose result is R. */
+template<class R>
+struct then_value_sig {
+    using type = set_value_t(R);
+};
+
+template<>
+struct then_value_sig<void> {
+    using type = set_value_t();
+};
+
+} /* namespace detail */
+
+template<class S>
+struct sender_completions;
+
+template<class... Vs>
+struct sender_completions<just_sender<Vs...>> {
+    using type = completion_signatures<set_value_t(Vs...)>;
+};
+
+template<class E>
+struct sender_completions<just_error_sender<E>> {
+    using type = completion_signatures<set_error_t(E)>;
+};
+
+template<>
+struct sender_completions<just_stopped_sender> {
+    using type = completion_signatures<set_stopped_t()>;
+};
+
+/* A then keeps the source's error and stopped signatures and replaces its value
+ * signature with the callback's result.  A source without a value signature
+ * stays without one. */
+template<class S, class F>
+struct sender_completions<then_sender<S, F>> {
+    using source = typename sender_completions<S>::type;
+    using source_has_value = typename detail::has_value_sig<source>;
+    using result = typename detail::senders_then_result<typename S::sync_value_type, F>::type;
+    using value_part = conditional_t<source_has_value::value,
+                                     completion_signatures<typename detail::then_value_sig<result>::type>,
+                                     completion_signatures<>>;
+    using type = typename detail::concat_sigs<value_part,
+                                              typename detail::non_value_sigs<source>::type>::type;
+};
+
 } /* namespace execution */
 } /* namespace std */
 
