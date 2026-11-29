@@ -1006,6 +1006,71 @@ struct sender_completions<let_value_sender<S, F>> {
     using type = typename detail::concat_sigs<continuation_sigs, source_sigs>::type;
 };
 
+namespace detail {
+
+template<class Sig>
+struct sig_is_error : false_type {};
+
+template<class E>
+struct sig_is_error<set_error_t(E)> : true_type {};
+
+template<class Sig>
+struct sig_is_stopped : false_type {};
+
+template<>
+struct sig_is_stopped<set_stopped_t()> : true_type {};
+
+/* Keeps the signatures for which Pred<Sig> is false. */
+/* True when some signature in the list satisfies Pred. */
+template<template<class> class Pred, class Sigs>
+struct any_sig : false_type {};
+
+template<template<class> class Pred, class... Sigs>
+struct any_sig<Pred, completion_signatures<Sigs...>> : bool_constant<(Pred<Sigs>::value || ...)> {};
+
+template<template<class> class Pred, class Sigs>
+struct drop_sigs;
+
+template<template<class> class Pred>
+struct drop_sigs<Pred, completion_signatures<>> {
+    using type = completion_signatures<>;
+};
+
+template<template<class> class Pred, class Head, class... Rest>
+struct drop_sigs<Pred, completion_signatures<Head, Rest...>> {
+    using tail = typename drop_sigs<Pred, completion_signatures<Rest...>>::type;
+    using type = conditional_t<Pred<Head>::value, tail, typename prepend_sig<Head, tail>::type>;
+};
+
+} /* namespace detail */
+
+/* let_error replaces the source's error signatures with the continuation's
+ * (the callback applied to exception_ptr); value and stopped signatures of the
+ * source are kept. */
+template<class S, class F>
+struct sender_completions<let_error_sender<S, F>> {
+    using source = typename sender_completions<S>::type;
+    using continuation = decltype(invoke(declval<F&>(), declval<exception_ptr>()));
+    using replaced = typename detail::concat_sigs<
+        typename detail::drop_sigs<detail::sig_is_error, source>::type,
+        typename sender_completions<continuation>::type>::type;
+    /* The continuation runs only on error, so a source without an error signature
+     * keeps its own signatures. */
+    using type = conditional_t<detail::any_sig<detail::sig_is_error, source>::value, replaced, source>;
+};
+
+/* let_stopped replaces the source's stopped signature with the continuation's
+ * (the callback applied to no arguments); value and error signatures are kept. */
+template<class S, class F>
+struct sender_completions<let_stopped_sender<S, F>> {
+    using source = typename sender_completions<S>::type;
+    using continuation = decltype(invoke(declval<F&>()));
+    using replaced = typename detail::concat_sigs<
+        typename detail::drop_sigs<detail::sig_is_stopped, source>::type,
+        typename sender_completions<continuation>::type>::type;
+    using type = conditional_t<detail::any_sig<detail::sig_is_stopped, source>::value, replaced, source>;
+};
+
 } /* namespace execution */
 } /* namespace std */
 
