@@ -19,6 +19,7 @@
 #include "deque.h"
 #include "exception.h"
 #include "functional.h"
+#include "memory.h"
 #include "optional.h"
 #include "atomic.h"
 #include "tuple.h"
@@ -654,7 +655,7 @@ struct when_all_state {
 
 template<class State, size_t I>
 struct when_all_child_receiver {
-    State* state;
+    std::shared_ptr<State> state;
 
     template<class... Vs>
     constexpr void set_value(Vs&&... vs) && {
@@ -689,10 +690,11 @@ struct when_all_sender {
         tuple<Senders...> children;
 
         constexpr void start() noexcept {
-            state_type state{std::move(receiver)};
+            /* Shared ownership: children may complete after start() returns. */
+            auto state = std::make_shared<state_type>(std::move(receiver));
             if constexpr (sizeof...(Senders) == 0) {
-                state.finished = true;
-                execution::set_value(std::move(state.receiver));
+                state->finished = true;
+                execution::set_value(std::move(state->receiver));
             } else {
                 start_all(state, make_index_sequence<sizeof...(Senders)>());
             }
@@ -700,14 +702,14 @@ struct when_all_sender {
 
     private:
         template<size_t... I>
-        constexpr void start_all(state_type& state, index_sequence<I...>) {
+        constexpr void start_all(const std::shared_ptr<state_type>& state, index_sequence<I...>) {
             (run_child<I>(state), ...);
         }
 
         template<size_t I>
-        constexpr void run_child(state_type& state) {
+        constexpr void run_child(const std::shared_ptr<state_type>& state) {
             auto op = execution::connect(get<I>(children),
-                                         detail::when_all_child_receiver<state_type, I>{&state});
+                                         detail::when_all_child_receiver<state_type, I>{state});
             execution::start(op);
         }
         public:
@@ -716,8 +718,6 @@ struct when_all_sender {
 
     template<class R>
     constexpr operation<remove_cvref_t<R>> connect(R&& r) const {
-        static_assert((detail::sender_completes_inline<Senders>::value && ...),
-                      "when_all currently requires senders that complete from start()");
         return operation<remove_cvref_t<R>>{std::forward<R>(r), children};
     }
 };
