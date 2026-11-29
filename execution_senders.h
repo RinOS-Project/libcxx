@@ -20,6 +20,7 @@
 #include "exception.h"
 #include "functional.h"
 #include "optional.h"
+#include "atomic.h"
 #include "tuple.h"
 #include "type_traits.h"
 #include "utility.h"
@@ -960,7 +961,7 @@ constexpr bulk_sender<remove_cvref_t<S>, Shape, remove_cvref_t<F>> bulk(S&& s, S
 namespace detail {
 
 struct stop_state {
-    bool requested = false;
+    atomic<bool> requested{false};
 };
 
 } /* namespace detail */
@@ -973,8 +974,9 @@ public:
     stop_source(const stop_source&) = delete;
     stop_source& operator=(const stop_source&) = delete;
 
-    constexpr void request_stop() noexcept { state_.requested = true; }
-    constexpr bool stop_requested() const noexcept { return state_.requested; }
+    /* Release/acquire: a stop requested on one thread is observed by tokens on others. */
+    void request_stop() noexcept { state_.requested.store(true, memory_order_release); }
+    bool stop_requested() const noexcept { return state_.requested.load(memory_order_acquire); }
 
     constexpr const detail::stop_state* state() const noexcept { return &state_; }
 
@@ -987,8 +989,8 @@ public:
     constexpr stop_token() noexcept = default;
     constexpr explicit stop_token(const stop_source& source) noexcept : state_(source.state()) {}
 
-    constexpr bool stop_requested() const noexcept {
-        return state_ != nullptr && state_->requested;
+    bool stop_requested() const noexcept {
+        return state_ != nullptr && state_->requested.load(memory_order_acquire);
     }
 
 private:
