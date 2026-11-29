@@ -20,9 +20,8 @@
  *     layout_transpose (transposed layout_stride is wrapped, not swapped; see
  *     the note on transposed())
  *
- * Not yet implemented: execution-policy overloads, the rank-k and rank-2k
- * updates, matrix-right-hand-side triangular solves, and the left/right
- * in-place triangular products.
+ * Not yet implemented: execution-policy overloads and the rank-k and rank-2k
+ * updates (the spec text for the rank-k section was not retrievable).
  *
  * Preconditions are enforced by trapping on extent mismatch.
  */
@@ -585,6 +584,7 @@ constexpr void triangular_matrix_vector_product(InMat A, Triangle, Diagonal, InO
         const size_t i = is_same_v<Triangle, upper_triangle_t> ? step : n - 1 - step;
         value_type sum{};
         for (size_t j = 0; j < n; ++j) {
+            if (!detail::linalg_stored<Triangle>(i, j)) continue;
             sum = static_cast<value_type>(sum +
                 detail::linalg_triangular_at<InMat, Triangle, Diagonal>(A, i, j) * y(j));
         }
@@ -1093,6 +1093,182 @@ constexpr auto transposed(mdspan<ElementType, Extents, Layout, Accessor> a) {
 template<class ElementType, class Extents, class Layout, class Accessor>
 constexpr auto conjugate_transposed(mdspan<ElementType, Extents, Layout, Accessor> a) {
     return conjugated(transposed(a));
+}
+
+/* ------------------------------------------------------------------ */
+/* Triangular matrix-matrix solves and in-place products               */
+/* ------------------------------------------------------------------ */
+
+/* Solves A X = B column by column.  X may be B (in place): each X(i, c) is
+ * written only after B(i, c) is read, and later reads touch solved entries. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view OutMat, class BinaryDivideOp>
+constexpr void linalg_left_solve_core(InMat A, Triangle, Diagonal, InMat2 B, OutMat X, BinaryDivideOp divide) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), B.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), X.extent(0)) ||
+        !detail::linalg_same_extent(B.extent(1), X.extent(1))) {
+        detail::linalg_contract_fail();
+    }
+    using value_type = typename OutMat::value_type;
+    const size_t n = static_cast<size_t>(A.extent(0));
+    const size_t cols = static_cast<size_t>(B.extent(1));
+    for (size_t c = 0; c < cols; ++c) {
+        for (size_t step = 0; step < n; ++step) {
+            const size_t i = is_same_v<Triangle, upper_triangle_t> ? n - 1 - step : step;
+            value_type sum = static_cast<value_type>(B(i, c));
+            for (size_t j = 0; j < n; ++j) {
+                if (j == i || !detail::linalg_stored<Triangle>(i, j)) continue;
+                sum = static_cast<value_type>(sum - A(i, j) * X(j, c));
+            }
+            if constexpr (is_same_v<Diagonal, implicit_unit_diagonal_t>) {
+                X(i, c) = sum;
+            } else {
+                X(i, c) = static_cast<value_type>(divide(sum, A(i, i)));
+            }
+        }
+    }
+}
+
+/* Solves X A = B row by row.  Column j of X A depends on columns k of X with
+ * A(k, j) stored and k != j: upper needs k < j (go forward), lower needs k > j. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view OutMat, class BinaryDivideOp>
+constexpr void linalg_right_solve_core(InMat A, Triangle, Diagonal, InMat2 B, OutMat X, BinaryDivideOp divide) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), B.extent(1)) ||
+        !detail::linalg_same_extent(B.extent(0), X.extent(0)) ||
+        !detail::linalg_same_extent(B.extent(1), X.extent(1))) {
+        detail::linalg_contract_fail();
+    }
+    using value_type = typename OutMat::value_type;
+    const size_t n = static_cast<size_t>(A.extent(0));
+    const size_t rows = static_cast<size_t>(B.extent(0));
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t step = 0; step < n; ++step) {
+            const size_t j = is_same_v<Triangle, upper_triangle_t> ? step : n - 1 - step;
+            value_type sum = static_cast<value_type>(B(r, j));
+            for (size_t k = 0; k < n; ++k) {
+                if (k == j || !detail::linalg_stored<Triangle>(k, j)) continue;
+                sum = static_cast<value_type>(sum - X(r, k) * A(k, j));
+            }
+            if constexpr (is_same_v<Diagonal, implicit_unit_diagonal_t>) {
+                X(r, j) = sum;
+            } else {
+                X(r, j) = static_cast<value_type>(divide(sum, A(j, j)));
+            }
+        }
+    }
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view OutMat, class BinaryDivideOp>
+    requires(!detail::linalg_mdspan<BinaryDivideOp>)
+constexpr void triangular_matrix_matrix_left_solve(InMat A, Triangle t, Diagonal d, InMat2 B, OutMat X,
+                                                   BinaryDivideOp divide) {
+    linalg_left_solve_core(A, t, d, B, X, divide);
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view OutMat>
+constexpr void triangular_matrix_matrix_left_solve(InMat A, Triangle t, Diagonal d, InMat2 B, OutMat X) {
+    linalg_left_solve_core(A, t, d, B, X, detail::linalg_divide_default{});
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InOutMat,
+         class BinaryDivideOp>
+    requires(!detail::linalg_mdspan<BinaryDivideOp>)
+constexpr void triangular_matrix_matrix_left_solve(InMat A, Triangle t, Diagonal d, InOutMat B,
+                                                   BinaryDivideOp divide) {
+    linalg_left_solve_core(A, t, d, B, B, divide);
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InOutMat>
+constexpr void triangular_matrix_matrix_left_solve(InMat A, Triangle t, Diagonal d, InOutMat B) {
+    linalg_left_solve_core(A, t, d, B, B, detail::linalg_divide_default{});
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view OutMat, class BinaryDivideOp>
+    requires(!detail::linalg_mdspan<BinaryDivideOp>)
+constexpr void triangular_matrix_matrix_right_solve(InMat A, Triangle t, Diagonal d, InMat2 B, OutMat X,
+                                                    BinaryDivideOp divide) {
+    linalg_right_solve_core(A, t, d, B, X, divide);
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view OutMat>
+constexpr void triangular_matrix_matrix_right_solve(InMat A, Triangle t, Diagonal d, InMat2 B, OutMat X) {
+    linalg_right_solve_core(A, t, d, B, X, detail::linalg_divide_default{});
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InOutMat,
+         class BinaryDivideOp>
+    requires(!detail::linalg_mdspan<BinaryDivideOp>)
+constexpr void triangular_matrix_matrix_right_solve(InMat A, Triangle t, Diagonal d, InOutMat B,
+                                                    BinaryDivideOp divide) {
+    linalg_right_solve_core(A, t, d, B, B, divide);
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InOutMat>
+constexpr void triangular_matrix_matrix_right_solve(InMat A, Triangle t, Diagonal d, InOutMat B) {
+    linalg_right_solve_core(A, t, d, B, B, detail::linalg_divide_default{});
+}
+
+/* C = A C in place. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InOutMat>
+constexpr void triangular_matrix_left_product(InMat A, Triangle, Diagonal, InOutMat C) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), C.extent(0))) {
+        detail::linalg_contract_fail();
+    }
+    using value_type = typename InOutMat::value_type;
+    const size_t n = static_cast<size_t>(A.extent(0));
+    const size_t cols = static_cast<size_t>(C.extent(1));
+    for (size_t c = 0; c < cols; ++c) {
+        /* Same row order as the in-place vector product. */
+        for (size_t step = 0; step < n; ++step) {
+            const size_t i = is_same_v<Triangle, upper_triangle_t> ? step : n - 1 - step;
+            value_type sum{};
+            for (size_t j = 0; j < n; ++j) {
+                if (!detail::linalg_stored<Triangle>(i, j)) continue;
+                sum = static_cast<value_type>(sum + detail::linalg_triangular_at<InMat, Triangle, Diagonal>(A, i, j) * C(j, c));
+            }
+            C(i, c) = sum;
+        }
+    }
+}
+
+/* C = C A in place.  Column j of the product reads columns k with A(k, j)
+ * stored and k != j, so upper goes backward over j and lower goes forward. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InOutMat>
+constexpr void triangular_matrix_right_product(InMat A, Triangle, Diagonal, InOutMat C) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), C.extent(1))) {
+        detail::linalg_contract_fail();
+    }
+    using value_type = typename InOutMat::value_type;
+    const size_t n = static_cast<size_t>(A.extent(0));
+    const size_t rows = static_cast<size_t>(C.extent(0));
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t step = 0; step < n; ++step) {
+            const size_t j = is_same_v<Triangle, upper_triangle_t> ? n - 1 - step : step;
+            value_type sum{};
+            for (size_t k = 0; k < n; ++k) {
+                if (!detail::linalg_stored<Triangle>(k, j)) continue;
+                sum = static_cast<value_type>(sum + C(r, k) * detail::linalg_triangular_at<InMat, Triangle, Diagonal>(A, k, j));
+            }
+            C(r, j) = sum;
+        }
+    }
 }
 
 } /* namespace linalg */
