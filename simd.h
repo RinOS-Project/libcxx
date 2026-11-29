@@ -10,7 +10,8 @@
  *   - reductions: reduce, reduce_min, reduce_max, all_of, any_of, none_of,
  *     reduce_count, reduce_min_index, reduce_max_index
  *   - min, max, clamp, abs, sqrt, fma
- *   - flags, unchecked_load/store, partial_load/store on contiguous ranges
+ *   - flags, unchecked_load/store, partial_load/store (masked and unmasked),
+ *     unchecked and partial gather/scatter on contiguous ranges
  *
  * The ABI is a fixed lane count scalar fallback.  The native width is 16 bytes
  * of lanes, so vec<T> has 16 / sizeof(T) lanes.  The synopsis has no `where`
@@ -485,6 +486,129 @@ constexpr void unchecked_store(const basic_vec<T, Abi>& v, R&& r, flags<Flags...
     auto* p = ranges::data(r);
     for (simd_size_type i = 0; i < Abi::size; ++i) {
         p[i] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
+    }
+}
+
+/* Masked load: lanes whose mask bit is false are value-initialized. */
+template<class V = void, class R, class M, class... Flags>
+constexpr auto unchecked_load(R&& r, const M& mask, flags<Flags...> = {}) {
+    using E = remove_cvref_t<decltype(*ranges::data(r))>;
+    using Out = conditional_t<is_void_v<V>, vec<E>, V>;
+    const auto* p = ranges::data(r);
+    return Out([&](auto ic) {
+        constexpr simd_size_type k = decltype(ic)::value;
+        return mask[k] ? static_cast<typename Out::value_type>(p[k]) : typename Out::value_type();
+    });
+}
+
+/* Partial load: lanes at or past the end of the range are value-initialized. */
+template<class V = void, class R, class... Flags>
+constexpr auto partial_load(R&& r, flags<Flags...> = {}) {
+    using E = remove_cvref_t<decltype(*ranges::data(r))>;
+    using Out = conditional_t<is_void_v<V>, vec<E>, V>;
+    const auto* p = ranges::data(r);
+    const size_t n = static_cast<size_t>(ranges::size(r));
+    return Out([&](auto ic) {
+        constexpr simd_size_type k = decltype(ic)::value;
+        return static_cast<size_t>(k) < n ? static_cast<typename Out::value_type>(p[k])
+                                          : typename Out::value_type();
+    });
+}
+
+/* Masked partial load: selected lanes past the end of the range are value-initialized. */
+template<class V = void, class R, class M, class... Flags>
+constexpr auto partial_load(R&& r, const M& mask, flags<Flags...> = {}) {
+    using E = remove_cvref_t<decltype(*ranges::data(r))>;
+    using Out = conditional_t<is_void_v<V>, vec<E>, V>;
+    const auto* p = ranges::data(r);
+    const size_t n = static_cast<size_t>(ranges::size(r));
+    return Out([&](auto ic) {
+        constexpr simd_size_type k = decltype(ic)::value;
+        return (mask[k] && static_cast<size_t>(k) < n)
+                   ? static_cast<typename Out::value_type>(p[k])
+                   : typename Out::value_type();
+    });
+}
+
+template<class T, class Abi, class R, class... Flags>
+constexpr void unchecked_store(const basic_vec<T, Abi>& v, const typename basic_vec<T, Abi>::mask_type& mask,
+                               R&& r, flags<Flags...> = {}) {
+    auto* p = ranges::data(r);
+    for (simd_size_type i = 0; i < Abi::size; ++i) {
+        if (mask[i]) p[i] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
+    }
+}
+
+/* Partial store: writes only the lanes that fall inside the range. */
+template<class T, class Abi, class R, class... Flags>
+constexpr void partial_store(const basic_vec<T, Abi>& v, R&& r, flags<Flags...> = {}) {
+    auto* p = ranges::data(r);
+    const size_t n = static_cast<size_t>(ranges::size(r));
+    for (simd_size_type i = 0; i < Abi::size; ++i) {
+        if (static_cast<size_t>(i) < n) p[i] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
+    }
+}
+
+template<class T, class Abi, class M, class R, class... Flags>
+constexpr void partial_store(const basic_vec<T, Abi>& v, const M& mask, R&& r, flags<Flags...> = {}) {
+    auto* p = ranges::data(r);
+    const size_t n = static_cast<size_t>(ranges::size(r));
+    for (simd_size_type i = 0; i < Abi::size; ++i) {
+        if (mask[i] && static_cast<size_t>(i) < n) p[i] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
+    }
+}
+
+/* Gather: lane i reads r[indices[i]]. The unchecked form assumes every index
+ * is in range. */
+template<class V = void, class R, class I, class IAbi, class... Flags>
+    requires(is_integral_v<typename basic_vec<I, IAbi>::value_type>)
+constexpr auto unchecked_gather_from(R&& r, const basic_vec<I, IAbi>& indices, flags<Flags...> = {}) {
+    using E = remove_cvref_t<decltype(*ranges::data(r))>;
+    using Out = conditional_t<is_void_v<V>, vec<E, static_cast<simd_size_type>(IAbi::size)>, V>;
+    const auto* p = ranges::data(r);
+    return Out([&](auto ic) {
+        constexpr simd_size_type k = decltype(ic)::value;
+        return static_cast<typename Out::value_type>(p[indices[k]]);
+    });
+}
+
+/* Partial gather: lanes whose index falls outside the range are value-initialized. */
+template<class V = void, class R, class I, class IAbi, class... Flags>
+    requires(is_integral_v<typename basic_vec<I, IAbi>::value_type>)
+constexpr auto partial_gather_from(R&& r, const basic_vec<I, IAbi>& indices, flags<Flags...> = {}) {
+    using E = remove_cvref_t<decltype(*ranges::data(r))>;
+    using Out = conditional_t<is_void_v<V>, vec<E, static_cast<simd_size_type>(IAbi::size)>, V>;
+    const auto* p = ranges::data(r);
+    const size_t n = static_cast<size_t>(ranges::size(r));
+    return Out([&](auto ic) {
+        constexpr simd_size_type k = decltype(ic)::value;
+        const size_t idx = static_cast<size_t>(indices[k]);
+        return idx < n ? static_cast<typename Out::value_type>(p[idx]) : typename Out::value_type();
+    });
+}
+
+/* Scatter: lane i writes r[indices[i]]. The unchecked form assumes every index
+ * is in range. */
+template<class T, class Abi, class I, class IAbi, class R, class... Flags>
+    requires(is_integral_v<typename basic_vec<I, IAbi>::value_type> && IAbi::size == Abi::size)
+constexpr void unchecked_scatter_to(const basic_vec<T, Abi>& v, const basic_vec<I, IAbi>& indices,
+                                    R&& r, flags<Flags...> = {}) {
+    auto* p = ranges::data(r);
+    for (simd_size_type i = 0; i < Abi::size; ++i) {
+        p[indices[i]] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
+    }
+}
+
+/* Partial scatter: lanes whose index falls outside the range are not written. */
+template<class T, class Abi, class I, class IAbi, class R, class... Flags>
+    requires(is_integral_v<typename basic_vec<I, IAbi>::value_type> && IAbi::size == Abi::size)
+constexpr void partial_scatter_to(const basic_vec<T, Abi>& v, const basic_vec<I, IAbi>& indices,
+                                  R&& r, flags<Flags...> = {}) {
+    auto* p = ranges::data(r);
+    const size_t n = static_cast<size_t>(ranges::size(r));
+    for (simd_size_type i = 0; i < Abi::size; ++i) {
+        const size_t idx = static_cast<size_t>(indices[i]);
+        if (idx < n) p[idx] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
     }
 }
 
