@@ -1,16 +1,11 @@
 /*
  * RinOS C++ sender/receiver core (P2300 subset)
  *
- * Implemented in std::execution:
- *   - customization points set_value, set_error, set_stopped, connect, start,
- *     schedule (member-function dispatch)
- *   - senders just, just_error, just_stopped, then
- *   - sync_wait for senders with at most one value
- *   - run_loop: a single-threaded queue with a scheduler
- *
- * Each sender publishes sync_value_type: the single value type, or void.
- * Not implemented: get_completion_signatures, let-style and when_all adaptors,
- * tag_invoke customization, and multi-value sync_wait.
+ * This header provides a freestanding subset of std::execution. Sender value
+ * metadata uses sync_value_type: a single value type, void, or
+ * sender_values<Vs...> for a multi-argument set_value completion. Adaptors
+ * that keep temporary operation state accept only explicitly known inline
+ * senders; asynchronous operation-state ownership is not implemented here.
  */
 
 #ifndef RINCXX_EXECUTION_SENDERS_H
@@ -52,7 +47,26 @@ struct value_shape<> {
     using type = void;
 };
 
+/* An operation state is neither copyable nor movable: the pin member deletes both,
+ * and connect returns the operation as a prvalue, which guaranteed copy elision allows. */
 namespace detail {
+
+struct operation_pin {
+    operation_pin() = default;
+    operation_pin(const operation_pin&) = delete;
+    operation_pin(operation_pin&&) = delete;
+    operation_pin& operator=(const operation_pin&) = delete;
+    operation_pin& operator=(operation_pin&&) = delete;
+};
+
+} /* namespace detail */
+
+namespace detail {
+
+/* Only senders explicitly known to complete from start() may be composed by
+ * adaptors whose operation state currently lives on the caller's stack. */
+template<class S>
+struct sender_completes_inline : false_type {};
 
 template<class Pack>
 struct value_shape_of;
@@ -61,12 +75,6 @@ template<class... Vs>
 struct value_shape_of<sender_values<Vs...>> {
     using type = typename value_shape<Vs...>::type;
 };
-
-template<class T>
-struct is_sender_values : false_type {};
-
-template<class... Vs>
-struct is_sender_values<sender_values<Vs...>> : true_type {};
 
 } /* namespace detail */
 
@@ -168,7 +176,7 @@ inline constexpr detail::schedule_fn schedule{};
 
 namespace detail {
 
-/* Result type used by sync_wait: the single value type, or bool when the
+/* Result type used by sync_wait: a value, tuple of values, or bool when the
  * sender completes with no value. */
 template<class V>
 struct senders_sync_result {
@@ -222,6 +230,8 @@ struct just_sender {
                 set_value(std::move(receiver), std::forward<decltype(vs)>(vs)...);
             }, std::move(values));
         }
+        public:
+        detail::operation_pin pin_{};
     };
 
     template<class R>
@@ -248,6 +258,8 @@ struct just_error_sender {
         constexpr void start() noexcept {
             set_error(std::move(receiver), std::move(error));
         }
+        public:
+        detail::operation_pin pin_{};
     };
 
     template<class R>
@@ -271,6 +283,8 @@ struct just_stopped_sender {
         constexpr void start() noexcept {
             set_stopped(std::move(receiver));
         }
+        public:
+        detail::operation_pin pin_{};
     };
 
     template<class R>
@@ -424,6 +438,8 @@ public:
                         execution::set_stopped(std::move(r));
                     }});
             }
+            public:
+            detail::operation_pin pin_{};
         };
 
         struct sender {
@@ -498,10 +514,6 @@ namespace detail {
 /* Marker for a child that completes with no value, so it contributes no argument. */
 struct when_all_void_t {};
 
-template<class S>
-using when_all_value_t = conditional_t<is_void_v<typename S::sync_value_type>,
-                                       when_all_void_t, typename S::sync_value_type>;
-
 /* Packs a child's value as the argument list it contributes. */
 template<class T>
 struct when_all_contrib {
@@ -511,6 +523,11 @@ struct when_all_contrib {
 template<>
 struct when_all_contrib<void> {
     using type = sender_values<>;
+};
+
+template<class... Vs>
+struct when_all_contrib<sender_values<Vs...>> {
+    using type = sender_values<Vs...>;
 };
 
 template<class... Packs>
@@ -535,25 +552,66 @@ template<class... Senders>
 using when_all_values_t = typename when_all_concat<
     typename when_all_contrib<typename Senders::sync_value_type>::type...>::type;
 
-/* Shared completion state for one when_all operation.  Children run synchronously
- * inside start(), which owns this state, so the child receivers' pointers stay
- * valid for the whole run.  Completion delivers each non-void child's value as a
- * separate argument, as P2300 specifies. */
-template<class R, class... Vs>
+/* A child contributes zero, one, or several completion arguments. */
+template<class V>
+struct when_all_slot {
+    optional<V> value{};
+
+    template<class U>
+    constexpr void store(U&& v) {
+        value = V(std::forward<U>(v));
+    }
+
+    constexpr tuple<V> take() {
+        return tuple<V>(std::move(*value));
+    }
+};
+
+template<>
+struct when_all_slot<void> {
+    constexpr void store() noexcept {}
+    constexpr tuple<> take() const noexcept { return {}; }
+};
+
+template<class... Vs>
+struct when_all_slot<sender_values<Vs...>> {
+    tuple<optional<Vs>...> values{};
+
+    template<class... Us>
+        requires(sizeof...(Us) == sizeof...(Vs))
+    constexpr void store(Us&&... vs) {
+        store_values(make_index_sequence<sizeof...(Vs)>(), std::forward<Us>(vs)...);
+    }
+
+    constexpr tuple<Vs...> take() {
+        return apply([](auto&... slots) {
+            return tuple<Vs...>(std::move(*slots)...);
+        }, values);
+    }
+
+private:
+    template<size_t... I, class... Us>
+    constexpr void store_values(index_sequence<I...>, Us&&... vs) {
+        ((get<I>(values) = Vs(std::forward<Us>(vs))), ...);
+    }
+};
+
+/* Shared state is local because this subset accepts only senders proven to
+ * complete inline.  Multi-value children are flattened into one set_value. */
+template<class R, class... ChildValues>
 struct when_all_state {
     R receiver;
-    tuple<optional<Vs>...> slots{};
-    size_t remaining = sizeof...(Vs);
+    tuple<when_all_slot<ChildValues>...> slots{};
+    size_t remaining = sizeof...(ChildValues);
     bool finished = false;
 
-    template<size_t I, class V>
-    constexpr void complete_value(V&& v) {
+    template<size_t I, class... Vs>
+    constexpr void complete_value(Vs&&... vs) {
         if (finished) return;
-        using Slot = typename tuple_element<I, tuple<Vs...>>::type;
-        get<I>(slots) = static_cast<Slot>(std::forward<V>(v));
+        get<I>(slots).store(std::forward<Vs>(vs)...);
         if (--remaining == 0) {
             finished = true;
-            deliver(make_index_sequence<sizeof...(Vs)>());
+            deliver(make_index_sequence<sizeof...(ChildValues)>());
         }
     }
 
@@ -572,12 +630,7 @@ struct when_all_state {
 
     template<size_t I>
     constexpr auto contribution() {
-        using V = typename tuple_element<I, tuple<Vs...>>::type;
-        if constexpr (is_same_v<V, when_all_void_t>) {
-            return tuple<>();
-        } else {
-            return tuple<V>(std::move(*get<I>(slots)));
-        }
+        return get<I>(slots).take();
     }
 
     template<size_t... I>
@@ -593,14 +646,9 @@ template<class State, size_t I>
 struct when_all_child_receiver {
     State* state;
 
-    template<class V>
-        requires(!is_same_v<remove_cvref_t<V>, when_all_void_t>)
-    constexpr void set_value(V&& v) && {
-        state->template complete_value<I>(std::forward<V>(v));
-    }
-
-    constexpr void set_value() && {
-        state->template complete_value<I>(when_all_void_t{});
+    template<class... Vs>
+    constexpr void set_value(Vs&&... vs) && {
+        state->template complete_value<I>(std::forward<Vs>(vs)...);
     }
 
     template<class E>
@@ -615,27 +663,29 @@ struct when_all_child_receiver {
 
 } /* namespace detail */
 
-/* when_all: completes with one set_value carrying every non-void child's value, or
- * with the first error or stop.  Children are started in order from start(). */
+/* when_all: completes with one set_value carrying all child value arguments, or
+ * with the first error or stop. Children are started in order from start(). */
 template<class... Senders>
 struct when_all_sender {
-    static_assert(!(detail::is_sender_values<typename Senders::sync_value_type>::value || ...),
-                  "when_all does not flatten nested multi-value children");
-
     using sync_value_type = typename detail::value_shape_of<detail::when_all_values_t<Senders...>>::type;
 
     tuple<Senders...> children;
 
     template<class R>
     struct operation {
-        using state_type = detail::when_all_state<R, detail::when_all_value_t<Senders>...>;
+        using state_type = detail::when_all_state<R, typename Senders::sync_value_type...>;
 
         R receiver;
         tuple<Senders...> children;
 
         constexpr void start() noexcept {
-            state_type state{std::move(receiver), {}, sizeof...(Senders), false};
-            start_all(state, make_index_sequence<sizeof...(Senders)>());
+            state_type state{std::move(receiver)};
+            if constexpr (sizeof...(Senders) == 0) {
+                state.finished = true;
+                execution::set_value(std::move(state.receiver));
+            } else {
+                start_all(state, make_index_sequence<sizeof...(Senders)>());
+            }
         }
 
     private:
@@ -650,10 +700,14 @@ struct when_all_sender {
                                          detail::when_all_child_receiver<state_type, I>{&state});
             execution::start(op);
         }
+        public:
+        detail::operation_pin pin_{};
     };
 
     template<class R>
     constexpr operation<remove_cvref_t<R>> connect(R&& r) const {
+        static_assert((detail::sender_completes_inline<Senders>::value && ...),
+                      "when_all currently requires senders that complete from start()");
         return operation<remove_cvref_t<R>>{std::forward<R>(r), children};
     }
 };
@@ -669,9 +723,10 @@ constexpr when_all_sender<remove_cvref_t<Senders>...> when_all(Senders&&... send
 
 namespace detail {
 
-/* The sender returned by the callback is connected to the outer receiver and
- * started from inside set_value.  Synchronous senders complete before that
- * call returns; queued senders keep only the receiver they moved. */
+/* The sender returned by the callback is connected and started from inside
+ * set_value.  The current operation-state model therefore requires that
+ * continuation to complete inline; asynchronous continuation ownership remains
+ * outside this subset. */
 template<class F, class R>
 struct let_value_receiver {
     R receiver;
@@ -720,6 +775,10 @@ struct let_value_sender {
 
     template<class R>
     constexpr auto connect(R&& r) const {
+        using next_sender = typename detail::let_value_result<typename S::sync_value_type, F>::type;
+        static_assert(detail::sender_completes_inline<S>::value &&
+                          detail::sender_completes_inline<next_sender>::value,
+                      "let_value currently requires inline source and continuation senders");
         return execution::connect(sender, detail::let_value_receiver<F, remove_cvref_t<R>>{
                                               std::forward<R>(r), function});
     }
@@ -800,6 +859,10 @@ struct let_error_sender {
 
     template<class R>
     constexpr auto connect(R&& r) const {
+        using next_sender = decltype(invoke(declval<F&>(), declval<exception_ptr>()));
+        static_assert(detail::sender_completes_inline<S>::value &&
+                          detail::sender_completes_inline<next_sender>::value,
+                      "let_error currently requires inline source and continuation senders");
         return execution::connect(sender, detail::let_error_receiver<F, remove_cvref_t<R>>{
                                               std::forward<R>(r), function});
     }
@@ -821,6 +884,10 @@ struct let_stopped_sender {
 
     template<class R>
     constexpr auto connect(R&& r) const {
+        using next_sender = decltype(invoke(declval<F&>()));
+        static_assert(detail::sender_completes_inline<S>::value &&
+                          detail::sender_completes_inline<next_sender>::value,
+                      "let_stopped currently requires inline source and continuation senders");
         return execution::connect(sender, detail::let_stopped_receiver<F, remove_cvref_t<R>>{
                                               std::forward<R>(r), function});
     }
@@ -975,10 +1042,14 @@ struct stop_when_sender {
             auto op = execution::connect(std::move(sender), std::move(receiver));
             execution::start(op);
         }
+        public:
+        detail::operation_pin pin_{};
     };
 
     template<class R>
     constexpr operation<remove_cvref_t<R>> connect(R&& r) const {
+        static_assert(detail::sender_completes_inline<S>::value,
+                      "stop_when currently requires an inline sender");
         return operation<remove_cvref_t<R>>{std::forward<R>(r), sender, token};
     }
 };
@@ -987,6 +1058,48 @@ template<class S>
 constexpr stop_when_sender<remove_cvref_t<S>> stop_when(S&& s, stop_token token) {
     return {std::forward<S>(s), token};
 }
+
+namespace detail {
+
+template<class... Vs>
+struct sender_completes_inline<just_sender<Vs...>> : true_type {};
+
+template<class E>
+struct sender_completes_inline<just_error_sender<E>> : true_type {};
+
+template<>
+struct sender_completes_inline<just_stopped_sender> : true_type {};
+
+template<class S, class F>
+struct sender_completes_inline<then_sender<S, F>> : sender_completes_inline<S> {};
+
+template<class S, class F>
+struct sender_completes_inline<let_value_sender<S, F>>
+    : bool_constant<sender_completes_inline<S>::value &&
+                    sender_completes_inline<
+                        typename let_value_result<typename S::sync_value_type, F>::type>::value> {};
+
+template<class S, class F>
+struct sender_completes_inline<let_error_sender<S, F>>
+    : bool_constant<sender_completes_inline<S>::value &&
+                    sender_completes_inline<decltype(invoke(declval<F&>(), declval<exception_ptr>()))>::value> {};
+
+template<class S, class F>
+struct sender_completes_inline<let_stopped_sender<S, F>>
+    : bool_constant<sender_completes_inline<S>::value &&
+                    sender_completes_inline<decltype(invoke(declval<F&>()))>::value> {};
+
+template<class S, class Shape, class F>
+struct sender_completes_inline<bulk_sender<S, Shape, F>> : sender_completes_inline<S> {};
+
+template<class S>
+struct sender_completes_inline<stop_when_sender<S>> : sender_completes_inline<S> {};
+
+template<class... Senders>
+struct sender_completes_inline<when_all_sender<Senders...>>
+    : bool_constant<(sender_completes_inline<Senders>::value && ...)> {};
+
+} /* namespace detail */
 
 /* ------------------------------------------------------------------ */
 /* Completion signatures (P2300 form)                                  */
