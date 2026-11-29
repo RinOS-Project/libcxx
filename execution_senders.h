@@ -380,6 +380,129 @@ private:
     deque<function<void()>> queue_;
 };
 
+/* ------------------------------------------------------------------ */
+/* when_all                                                            */
+/* ------------------------------------------------------------------ */
+
+namespace detail {
+
+template<class S>
+using when_all_value_t = conditional_t<is_void_v<typename S::sync_value_type>, bool, typename S::sync_value_type>;
+
+/* Shared completion state for one when_all operation.  Children run
+ * synchronously inside start(), which owns this state, so the pointers the
+ * child receivers hold stay valid for the whole run. */
+template<class R, class... Vs>
+struct when_all_state {
+    R receiver;
+    tuple<optional<Vs>...> slots{};
+    size_t remaining = sizeof...(Vs);
+    bool finished = false;
+
+    template<class V>
+    constexpr void complete_value(size_t index, V&& v) {
+        if (finished) return;
+        store_value(index, std::forward<V>(v), make_index_sequence<sizeof...(Vs)>());
+        if (--remaining == 0) {
+            finished = true;
+            tuple<Vs...> values = apply([](auto&... os) {
+                return tuple<Vs...>(std::move(*os)...);
+            }, slots);
+            execution::set_value(std::move(receiver), std::move(values));
+        }
+    }
+
+    template<class E>
+    constexpr void complete_error(E&& e) {
+        if (finished) return;
+        finished = true;
+        execution::set_error(std::move(receiver), std::forward<E>(e));
+    }
+
+    constexpr void complete_stopped() {
+        if (finished) return;
+        finished = true;
+        execution::set_stopped(std::move(receiver));
+    }
+
+private:
+    template<class V, size_t... I>
+    constexpr void store_value(size_t index, V&& v, index_sequence<I...>) {
+        ((index == I ? (get<I>(slots) = static_cast<typename tuple_element<I, tuple<Vs...>>::type>(
+                           std::forward<V>(v)), 0) : 0), ...);
+    }
+};
+
+template<class State>
+struct when_all_child_receiver {
+    State* state;
+    size_t index;
+
+    template<class V>
+    constexpr void set_value(V&& v) && {
+        state->complete_value(index, std::forward<V>(v));
+    }
+
+    constexpr void set_value() && {
+        state->complete_value(index, true);
+    }
+
+    template<class E>
+    constexpr void set_error(E&& e) && {
+        state->complete_error(std::forward<E>(e));
+    }
+
+    constexpr void set_stopped() && {
+        state->complete_stopped();
+    }
+};
+
+} /* namespace detail */
+
+/* when_all: completes with a tuple of every child's single value, or with the
+ * first error or stop.  Children are started in order from start(). */
+template<class... Senders>
+struct when_all_sender {
+    using sync_value_type = tuple<detail::when_all_value_t<Senders>...>;
+    tuple<Senders...> children;
+
+    template<class R>
+    struct operation {
+        using state_type = detail::when_all_state<R, detail::when_all_value_t<Senders>...>;
+
+        R receiver;
+        tuple<Senders...> children;
+
+        constexpr void start() noexcept {
+            state_type state{std::move(receiver), {}, sizeof...(Senders), false};
+            start_all(state, make_index_sequence<sizeof...(Senders)>());
+        }
+
+    private:
+        template<size_t... I>
+        constexpr void start_all(state_type& state, index_sequence<I...>) {
+            (run_child<I>(state), ...);
+        }
+
+        template<size_t I>
+        constexpr void run_child(state_type& state) {
+            auto op = execution::connect(get<I>(children),
+                                         detail::when_all_child_receiver<state_type>{&state, I});
+            execution::start(op);
+        }
+    };
+
+    template<class R>
+    constexpr operation<remove_cvref_t<R>> connect(R&& r) const {
+        return operation<remove_cvref_t<R>>{std::forward<R>(r), children};
+    }
+};
+
+template<class... Senders>
+constexpr when_all_sender<remove_cvref_t<Senders>...> when_all(Senders&&... senders) {
+    return {tuple<remove_cvref_t<Senders>...>(std::forward<Senders>(senders)...)};
+}
+
 } /* namespace execution */
 } /* namespace std */
 
