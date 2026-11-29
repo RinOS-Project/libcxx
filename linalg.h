@@ -1,13 +1,26 @@
 /*
  * RinOS C++ <linalg>
  * C++26 basic linear algebra subprograms over std::mdspan (non-execution-policy
- * overloads).  Implemented: BLAS level 1 (scale, copy, add, swap_elements,
- * dot, dotc, vector_two_norm, vector_abs_sum, vector_idx_abs_max), matrix
- * norms (matrix_frob_norm, matrix_one_norm, matrix_inf_norm), BLAS level 2
- * matrix_vector_product, BLAS level 3 matrix_product, and layout_blas_packed.
+ * overloads).
  *
- * Not yet implemented: execution-policy overloads, symmetric/hermitian/
- * triangular products and solves, scaled/conjugated/transposed accessors.
+ * Implemented:
+ *   - tags: upper_triangle, lower_triangle, implicit_unit_diagonal,
+ *     explicit_diagonal, column_major, row_major
+ *   - BLAS level 1: scale, copy, add, swap_elements, dot, dotc,
+ *     vector_two_norm, vector_abs_sum, vector_idx_abs_max
+ *   - matrix norms: matrix_frob_norm, matrix_one_norm, matrix_inf_norm
+ *   - level 2: matrix_vector_product, symmetric_matrix_vector_product,
+ *     hermitian_matrix_vector_product, triangular_matrix_vector_product,
+ *     triangular_matrix_vector_solve (vector right-hand side)
+ *   - level 3: matrix_product, symmetric_matrix_product,
+ *     hermitian_matrix_product, triangular_matrix_product
+ *   - layout_blas_packed
+ *
+ * Not yet implemented: execution-policy overloads, scaled/conjugated/transposed
+ * accessors, layout_transpose, the rank-k updates, and the matrix-right-hand-side
+ * triangular solves.
+ *
+ * Preconditions are enforced by trapping on extent mismatch.
  */
 
 #ifndef RINCXX_LINALG_H
@@ -26,12 +39,17 @@
 namespace std {
 namespace linalg {
 
-struct upper_triangle_t {};
-struct lower_triangle_t {};
-struct column_major_t {};
-struct row_major_t {};
+struct upper_triangle_t { explicit upper_triangle_t() = default; };
+struct lower_triangle_t { explicit lower_triangle_t() = default; };
+struct implicit_unit_diagonal_t { explicit implicit_unit_diagonal_t() = default; };
+struct explicit_diagonal_t { explicit explicit_diagonal_t() = default; };
+struct column_major_t { explicit column_major_t() = default; };
+struct row_major_t { explicit row_major_t() = default; };
+
 inline constexpr upper_triangle_t upper_triangle{};
 inline constexpr lower_triangle_t lower_triangle{};
+inline constexpr implicit_unit_diagonal_t implicit_unit_diagonal{};
+inline constexpr explicit_diagonal_t explicit_diagonal{};
 inline constexpr column_major_t column_major{};
 inline constexpr row_major_t row_major{};
 
@@ -54,6 +72,12 @@ concept linalg_vector_view = linalg_mdspan<V> && V::rank() == 1;
 
 template<class M>
 concept linalg_matrix_view = linalg_mdspan<M> && M::rank() == 2;
+
+template<class T>
+concept linalg_triangle = is_same_v<T, upper_triangle_t> || is_same_v<T, lower_triangle_t>;
+
+template<class T>
+concept linalg_diagonal = is_same_v<T, implicit_unit_diagonal_t> || is_same_v<T, explicit_diagonal_t>;
 
 template<class T>
 constexpr T linalg_conj(const T& x) {
@@ -88,6 +112,79 @@ constexpr bool linalg_same_extent(Left left, Right right) noexcept {
 template<class T>
 using linalg_product_t = decltype(declval<T>() * declval<T>());
 
+/* Default division functor for the solves when no BinaryDivideOp is given. */
+struct linalg_divide_default {
+    template<class A, class B>
+    constexpr auto operator()(const A& a, const B& b) const {
+        return a / b;
+    }
+};
+
+/* True when (i, j) lies in the stored triangle. */
+template<class Triangle>
+constexpr bool linalg_stored(size_t i, size_t j) noexcept {
+    if constexpr (is_same_v<Triangle, upper_triangle_t>) {
+        return i <= j;
+    } else {
+        return i >= j;
+    }
+}
+
+/* Symmetric / hermitian element: read the stored triangle and mirror the other. */
+template<class Matrix, class Triangle, bool Hermitian>
+constexpr auto linalg_selfadjoint_at(const Matrix& A, size_t i, size_t j) {
+    using value_type = typename Matrix::value_type;
+    if (linalg_stored<Triangle>(i, j)) {
+        return static_cast<value_type>(A(i, j));
+    }
+    if constexpr (Hermitian) {
+        return static_cast<value_type>(linalg_conj(A(j, i)));
+    } else {
+        return static_cast<value_type>(A(j, i));
+    }
+}
+
+/* Triangular element: zero outside the stored triangle, unit diagonal when implicit. */
+template<class Matrix, class Triangle, class Diagonal>
+constexpr auto linalg_triangular_at(const Matrix& A, size_t i, size_t j) {
+    using value_type = typename Matrix::value_type;
+    if (!linalg_stored<Triangle>(i, j)) {
+        return value_type{};
+    }
+    if constexpr (is_same_v<Diagonal, implicit_unit_diagonal_t>) {
+        if (i == j) return static_cast<value_type>(1);
+    }
+    return static_cast<value_type>(A(i, j));
+}
+
+/* z(i) = init(i) + sum_j get(i, j) * x(j) for i in [0, rows), cols terms each.
+ * z may alias the storage of init's source only element-wise (read before write). */
+template<class Get, class InVec, class OutVec, class Init>
+constexpr void linalg_mv_core(size_t rows, size_t cols, Get get, InVec x, OutVec z, Init init) {
+    for (size_t i = 0; i < rows; ++i) {
+        typename OutVec::value_type sum = init(i);
+        for (size_t j = 0; j < cols; ++j) {
+            sum = static_cast<typename OutVec::value_type>(sum + get(i, j) * x(j));
+        }
+        z(i) = sum;
+    }
+}
+
+/* C(i, j) = init(i, j) + sum_k getA(i, k) * getB(k, j). */
+template<class GetA, class GetB, class OutMat, class Init>
+constexpr void linalg_mm_core(size_t rows, size_t inner, size_t cols,
+                              GetA getA, GetB getB, OutMat C, Init init) {
+    for (size_t i = 0; i < rows; ++i) {
+        for (size_t j = 0; j < cols; ++j) {
+            typename OutMat::value_type sum = init(i, j);
+            for (size_t k = 0; k < inner; ++k) {
+                sum = static_cast<typename OutMat::value_type>(sum + getA(i, k) * getB(k, j));
+            }
+            C(i, j) = sum;
+        }
+    }
+}
+
 } /* namespace detail */
 
 /* ------------------------------------------------------------------ */
@@ -96,8 +193,7 @@ using linalg_product_t = decltype(declval<T>() * declval<T>());
 
 template<class Triangle, class StorageOrder>
 class layout_blas_packed {
-    static_assert(is_same_v<Triangle, upper_triangle_t> ||
-                  is_same_v<Triangle, lower_triangle_t>,
+    static_assert(detail::linalg_triangle<Triangle>,
                   "layout_blas_packed requires an upper or lower triangle tag");
     static_assert(is_same_v<StorageOrder, column_major_t> ||
                   is_same_v<StorageOrder, row_major_t>,
@@ -134,17 +230,16 @@ public:
         }
 
         template<class Index0, class Index1>
-        constexpr index_type operator()(Index0 i0, Index1 i1) const noexcept {
-            index_type i = static_cast<index_type>(i0);
-            index_type j = static_cast<index_type>(i1);
+        constexpr index_type operator()(Index0 ind0, Index1 ind1) const noexcept {
+            index_type i = static_cast<index_type>(ind0);
+            index_type j = static_cast<index_type>(ind1);
             if (i > j) {
+                /* (*this)(j, i) per [linalg.layout.blas.packed]: the stored element is the
+                 * one with the smaller index first. */
                 index_type t = i;
                 i = j;
                 j = t;
             }
-            /* Mirrors the packed-index contract of [linalg.algs.blas1] for
-             * the stored triangle; the reflected branch addresses the same
-             * element as its transpose. */
             const index_type n = extents_.extent(0);
             if ((is_same_v<StorageOrder, column_major_t> &&
                  is_same_v<Triangle, upper_triangle_t>) ||
@@ -155,12 +250,18 @@ public:
             return static_cast<index_type>(j + n * i - i * (i + 1) / 2);
         }
 
-        static constexpr bool is_always_unique() noexcept { return true; }
+        static constexpr bool is_always_unique() noexcept {
+            return Extents::static_extent(0) < 2 || Extents::static_extent(1) < 2;
+        }
         static constexpr bool is_always_exhaustive() noexcept { return true; }
-        static constexpr bool is_always_strided() noexcept { return false; }
-        constexpr bool is_unique() const noexcept { return true; }
+        static constexpr bool is_always_strided() noexcept { return is_always_unique(); }
+        constexpr bool is_unique() const noexcept { return extents_.extent(0) < 2; }
         constexpr bool is_exhaustive() const noexcept { return true; }
-        constexpr bool is_strided() const noexcept { return false; }
+        constexpr bool is_strided() const noexcept { return extents_.extent(0) < 2; }
+        constexpr index_type stride(rank_type r) const noexcept {
+            (void)r;
+            return 1;
+        }
 
         template<class OtherExtents>
         friend constexpr bool operator==(const mapping& lhs,
@@ -248,11 +349,11 @@ constexpr auto dotc(InVec1 v1, InVec2 v2) {
     return dotc(v1, v2, R{});
 }
 
-/* init is the starting value of the accumulated sum of squares, so the
- * result is sqrt(init + sum |v_i|^2). */
+/* sqrt(|init|^2 + sum |v_i|^2): init is an additive squared term. */
 template<detail::linalg_vector_view InVec, detail::linalg_scalar Scalar>
 constexpr Scalar vector_two_norm(InVec v, Scalar init) {
-    Scalar sum = init;
+    const Scalar a0 = static_cast<Scalar>(detail::linalg_abs(init));
+    Scalar sum = static_cast<Scalar>(a0 * a0);
     for (size_t i = 0; i < static_cast<size_t>(v.extent(0)); ++i) {
         const Scalar a = static_cast<Scalar>(detail::linalg_abs(v(i)));
         sum = static_cast<Scalar>(sum + a * a);
@@ -302,9 +403,11 @@ constexpr typename InVec::size_type vector_idx_abs_max(InVec v) {
 /* Matrix norms                                                        */
 /* ------------------------------------------------------------------ */
 
+/* Frobenius norm, same squared-init convention as vector_two_norm. */
 template<detail::linalg_matrix_view InMat, detail::linalg_scalar Scalar>
 constexpr Scalar matrix_frob_norm(InMat A, Scalar init) {
-    Scalar sum = init;
+    const Scalar a0 = static_cast<Scalar>(detail::linalg_abs(init));
+    Scalar sum = static_cast<Scalar>(a0 * a0);
     for (size_t i = 0; i < static_cast<size_t>(A.extent(0)); ++i) {
         for (size_t j = 0; j < static_cast<size_t>(A.extent(1)); ++j) {
             const Scalar a = static_cast<Scalar>(detail::linalg_abs(A(i, j)));
@@ -320,18 +423,20 @@ constexpr auto matrix_frob_norm(InMat A) {
     return matrix_frob_norm(A, R{});
 }
 
-/* Maximum absolute column sum, combined with init by max. */
+/* One norm: init + max over columns of the column sum of |A(i, j)|.
+ * Returns init when there are no columns. */
 template<detail::linalg_matrix_view InMat, detail::linalg_scalar Scalar>
 constexpr Scalar matrix_one_norm(InMat A, Scalar init) {
-    Scalar best = init;
+    if (A.extent(1) == 0) return init;
+    Scalar best{};
     for (size_t j = 0; j < static_cast<size_t>(A.extent(1)); ++j) {
         Scalar column = Scalar{};
         for (size_t i = 0; i < static_cast<size_t>(A.extent(0)); ++i) {
             column = static_cast<Scalar>(column + detail::linalg_abs(A(i, j)));
         }
-        if (column > best) best = column;
+        if (j == 0 || column > best) best = column;
     }
-    return best;
+    return static_cast<Scalar>(init + best);
 }
 
 template<detail::linalg_matrix_view InMat>
@@ -340,18 +445,19 @@ constexpr auto matrix_one_norm(InMat A) {
     return matrix_one_norm(A, R{});
 }
 
-/* Maximum absolute row sum, combined with init by max. */
+/* Infinity norm: init + max over rows of the row sum of |A(i, j)|. */
 template<detail::linalg_matrix_view InMat, detail::linalg_scalar Scalar>
 constexpr Scalar matrix_inf_norm(InMat A, Scalar init) {
-    Scalar best = init;
+    if (A.extent(0) == 0) return init;
+    Scalar best{};
     for (size_t i = 0; i < static_cast<size_t>(A.extent(0)); ++i) {
         Scalar row = Scalar{};
         for (size_t j = 0; j < static_cast<size_t>(A.extent(1)); ++j) {
             row = static_cast<Scalar>(row + detail::linalg_abs(A(i, j)));
         }
-        if (row > best) best = row;
+        if (i == 0 || row > best) best = row;
     }
-    return best;
+    return static_cast<Scalar>(init + best);
 }
 
 template<detail::linalg_matrix_view InMat>
@@ -361,7 +467,7 @@ constexpr auto matrix_inf_norm(InMat A) {
 }
 
 /* ------------------------------------------------------------------ */
-/* BLAS level 2 and 3                                                  */
+/* BLAS level 2                                                        */
 /* ------------------------------------------------------------------ */
 
 /* y = A x; y must not alias x. */
@@ -372,16 +478,12 @@ constexpr void matrix_vector_product(InMat A, InVec x, OutVec y) {
         !detail::linalg_same_extent(A.extent(0), y.extent(0))) {
         detail::linalg_contract_fail();
     }
-    for (size_t i = 0; i < static_cast<size_t>(A.extent(0)); ++i) {
-        typename OutVec::value_type sum{};
-        for (size_t j = 0; j < static_cast<size_t>(A.extent(1)); ++j) {
-            sum = static_cast<typename OutVec::value_type>(sum + A(i, j) * x(j));
-        }
-        y(i) = sum;
-    }
+    detail::linalg_mv_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        [&](size_t i, size_t j) { return A(i, j); }, x, y,
+        [](size_t) { return typename OutVec::value_type{}; });
 }
 
-/* z = y + A x; z must not alias x. */
+/* z = y + A x; z must not alias x. z may alias y. */
 template<detail::linalg_matrix_view InMat, detail::linalg_vector_view InVec1,
          detail::linalg_vector_view InVec2, detail::linalg_vector_view OutVec>
 constexpr void matrix_vector_product(InMat A, InVec1 x, InVec2 y, OutVec z) {
@@ -390,14 +492,182 @@ constexpr void matrix_vector_product(InMat A, InVec1 x, InVec2 y, OutVec z) {
         !detail::linalg_same_extent(A.extent(0), z.extent(0))) {
         detail::linalg_contract_fail();
     }
-    for (size_t i = 0; i < static_cast<size_t>(A.extent(0)); ++i) {
-        typename OutVec::value_type sum = static_cast<typename OutVec::value_type>(y(i));
-        for (size_t j = 0; j < static_cast<size_t>(A.extent(1)); ++j) {
-            sum = static_cast<typename OutVec::value_type>(sum + A(i, j) * x(j));
+    detail::linalg_mv_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        [&](size_t i, size_t j) { return A(i, j); }, x, z,
+        [&](size_t i) { return static_cast<typename OutVec::value_type>(y(i)); });
+}
+
+/* y = A x with A symmetric (only the Triangle part of A is read). */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_vector_view InVec, detail::linalg_vector_view OutVec>
+constexpr void symmetric_matrix_vector_product(InMat A, Triangle, InVec x, OutVec y) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), x.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), y.extent(0))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mv_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        [&](size_t i, size_t j) { return detail::linalg_selfadjoint_at<InMat, Triangle, false>(A, i, j); },
+        x, y, [](size_t) { return typename OutVec::value_type{}; });
+}
+
+/* z = y + A x with A symmetric; z may alias y. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_vector_view InVec1, detail::linalg_vector_view InVec2,
+         detail::linalg_vector_view OutVec>
+constexpr void symmetric_matrix_vector_product(InMat A, Triangle, InVec1 x, InVec2 y, OutVec z) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), x.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), y.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), z.extent(0))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mv_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        [&](size_t i, size_t j) { return detail::linalg_selfadjoint_at<InMat, Triangle, false>(A, i, j); },
+        x, z, [&](size_t i) { return static_cast<typename OutVec::value_type>(y(i)); });
+}
+
+/* y = A x with A Hermitian (diagonal taken from the stored triangle). */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_vector_view InVec, detail::linalg_vector_view OutVec>
+constexpr void hermitian_matrix_vector_product(InMat A, Triangle, InVec x, OutVec y) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), x.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), y.extent(0))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mv_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        [&](size_t i, size_t j) { return detail::linalg_selfadjoint_at<InMat, Triangle, true>(A, i, j); },
+        x, y, [](size_t) { return typename OutVec::value_type{}; });
+}
+
+/* z = y + A x with A Hermitian; z may alias y. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_vector_view InVec1, detail::linalg_vector_view InVec2,
+         detail::linalg_vector_view OutVec>
+constexpr void hermitian_matrix_vector_product(InMat A, Triangle, InVec1 x, InVec2 y, OutVec z) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), x.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), y.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), z.extent(0))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mv_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        [&](size_t i, size_t j) { return detail::linalg_selfadjoint_at<InMat, Triangle, true>(A, i, j); },
+        x, z, [&](size_t i) { return static_cast<typename OutVec::value_type>(y(i)); });
+}
+
+/* y = A x with A triangular. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_vector_view InVec,
+         detail::linalg_vector_view OutVec>
+constexpr void triangular_matrix_vector_product(InMat A, Triangle, Diagonal, InVec x, OutVec y) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), x.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), y.extent(0))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mv_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        [&](size_t i, size_t j) { return detail::linalg_triangular_at<InMat, Triangle, Diagonal>(A, i, j); },
+        x, y, [](size_t) { return typename OutVec::value_type{}; });
+}
+
+/* y = A y in place.  Upper: rows read later entries, so go forward.
+ * Lower: rows read earlier entries, so go backward. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_vector_view InOutVec>
+constexpr void triangular_matrix_vector_product(InMat A, Triangle, Diagonal, InOutVec y) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), y.extent(0))) {
+        detail::linalg_contract_fail();
+    }
+    using value_type = typename InOutVec::value_type;
+    const size_t n = static_cast<size_t>(A.extent(0));
+    for (size_t step = 0; step < n; ++step) {
+        const size_t i = is_same_v<Triangle, upper_triangle_t> ? step : n - 1 - step;
+        value_type sum{};
+        for (size_t j = 0; j < n; ++j) {
+            sum = static_cast<value_type>(sum +
+                detail::linalg_triangular_at<InMat, Triangle, Diagonal>(A, i, j) * y(j));
         }
-        z(i) = sum;
+        y(i) = sum;
     }
 }
+
+/* z = y + A x with A triangular; z may alias y. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_vector_view InVec1,
+         detail::linalg_vector_view InVec2, detail::linalg_vector_view OutVec>
+constexpr void triangular_matrix_vector_product(InMat A, Triangle, Diagonal, InVec1 x, InVec2 y, OutVec z) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), x.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), y.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), z.extent(0))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mv_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        [&](size_t i, size_t j) { return detail::linalg_triangular_at<InMat, Triangle, Diagonal>(A, i, j); },
+        x, z, [&](size_t i) { return static_cast<typename OutVec::value_type>(y(i)); });
+}
+
+/* Solves A x = b for x with A triangular.  Back substitution for upper,
+ * forward substitution for lower.  Passing the same object as b and x
+ * solves in place: each x(i) is written only after b(i) is read, and
+ * later reads touch only already-solved entries. */
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_vector_view InVec,
+         detail::linalg_vector_view OutVec, class BinaryDivideOp>
+constexpr void linalg_triangular_solve_core(InMat A, Triangle, Diagonal, InVec b, OutVec x,
+                                            BinaryDivideOp divide) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), b.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), x.extent(0))) {
+        detail::linalg_contract_fail();
+    }
+    using value_type = typename OutVec::value_type;
+    const size_t n = static_cast<size_t>(A.extent(0));
+    for (size_t step = 0; step < n; ++step) {
+        const size_t i = is_same_v<Triangle, upper_triangle_t> ? n - 1 - step : step;
+        value_type sum = static_cast<value_type>(b(i));
+        for (size_t j = 0; j < n; ++j) {
+            if (j == i) continue;
+            if (!detail::linalg_stored<Triangle>(i, j)) continue;
+            sum = static_cast<value_type>(sum - A(i, j) * x(j));
+        }
+        if constexpr (is_same_v<Diagonal, implicit_unit_diagonal_t>) {
+            x(i) = sum;
+        } else {
+            x(i) = static_cast<value_type>(divide(sum, A(i, i)));
+        }
+    }
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_vector_view InVec,
+         detail::linalg_vector_view OutVec, class BinaryDivideOp>
+    requires(!detail::linalg_mdspan<BinaryDivideOp>)
+constexpr void triangular_matrix_vector_solve(InMat A, Triangle t, Diagonal d, InVec b, OutVec x,
+                                              BinaryDivideOp divide) {
+    linalg_triangular_solve_core(A, t, d, b, x, divide);
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_vector_view InVec,
+         detail::linalg_vector_view OutVec>
+constexpr void triangular_matrix_vector_solve(InMat A, Triangle t, Diagonal d, InVec b, OutVec x) {
+    linalg_triangular_solve_core(A, t, d, b, x, detail::linalg_divide_default{});
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_vector_view InOutVec,
+         class BinaryDivideOp>
+    requires(!detail::linalg_mdspan<BinaryDivideOp>)
+constexpr void triangular_matrix_vector_solve(InMat A, Triangle t, Diagonal d, InOutVec b,
+                                              BinaryDivideOp divide) {
+    linalg_triangular_solve_core(A, t, d, b, b, divide);
+}
+
+template<detail::linalg_matrix_view InMat, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_vector_view InOutVec>
+constexpr void triangular_matrix_vector_solve(InMat A, Triangle t, Diagonal d, InOutVec b) {
+    linalg_triangular_solve_core(A, t, d, b, b, detail::linalg_divide_default{});
+}
+
+/* ------------------------------------------------------------------ */
+/* BLAS level 3                                                        */
+/* ------------------------------------------------------------------ */
 
 /* C = A B; C must not alias A or B. */
 template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
@@ -408,19 +678,14 @@ constexpr void matrix_product(InMat1 A, InMat2 B, OutMat C) {
         !detail::linalg_same_extent(B.extent(1), C.extent(1))) {
         detail::linalg_contract_fail();
     }
-    for (size_t i = 0; i < static_cast<size_t>(A.extent(0)); ++i) {
-        for (size_t j = 0; j < static_cast<size_t>(B.extent(1)); ++j) {
-            typename OutMat::value_type sum{};
-            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k) {
-                sum = static_cast<typename OutMat::value_type>(sum + A(i, k) * B(k, j));
-            }
-            C(i, j) = sum;
-        }
-    }
+    detail::linalg_mm_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        static_cast<size_t>(B.extent(1)),
+        [&](size_t i, size_t k) { return A(i, k); },
+        [&](size_t k, size_t j) { return B(k, j); }, C,
+        [](size_t, size_t) { return typename OutMat::value_type{}; });
 }
 
-/* C = E + A B; C must not alias A, B, or E's storage in a way that changes
- * values before they are read. */
+/* C = E + A B; C may alias E. */
 template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
          detail::linalg_matrix_view InMat3, detail::linalg_matrix_view OutMat>
 constexpr void matrix_product(InMat1 A, InMat2 B, InMat3 E, OutMat C) {
@@ -431,15 +696,161 @@ constexpr void matrix_product(InMat1 A, InMat2 B, InMat3 E, OutMat C) {
         !detail::linalg_same_extent(E.extent(1), C.extent(1))) {
         detail::linalg_contract_fail();
     }
-    for (size_t i = 0; i < static_cast<size_t>(A.extent(0)); ++i) {
-        for (size_t j = 0; j < static_cast<size_t>(B.extent(1)); ++j) {
-            typename OutMat::value_type sum = static_cast<typename OutMat::value_type>(E(i, j));
-            for (size_t k = 0; k < static_cast<size_t>(A.extent(1)); ++k) {
-                sum = static_cast<typename OutMat::value_type>(sum + A(i, k) * B(k, j));
-            }
-            C(i, j) = sum;
-        }
+    detail::linalg_mm_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        static_cast<size_t>(B.extent(1)),
+        [&](size_t i, size_t k) { return A(i, k); },
+        [&](size_t k, size_t j) { return B(k, j); }, C,
+        [&](size_t i, size_t j) { return static_cast<typename OutMat::value_type>(E(i, j)); });
+}
+
+/* C = A B with A symmetric (only the Triangle part of A is read). */
+template<detail::linalg_matrix_view InMat1, detail::linalg_triangle Triangle,
+         detail::linalg_matrix_view InMat2, detail::linalg_matrix_view OutMat>
+constexpr void symmetric_matrix_product(InMat1 A, Triangle, InMat2 B, OutMat C) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), B.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), C.extent(0)) ||
+        !detail::linalg_same_extent(B.extent(1), C.extent(1))) {
+        detail::linalg_contract_fail();
     }
+    detail::linalg_mm_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        static_cast<size_t>(B.extent(1)),
+        [&](size_t i, size_t k) { return detail::linalg_selfadjoint_at<InMat1, Triangle, false>(A, i, k); },
+        [&](size_t k, size_t j) { return B(k, j); }, C,
+        [](size_t, size_t) { return typename OutMat::value_type{}; });
+}
+
+/* C = A B with the triangle tag after B; same product as above. */
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_triangle Triangle, detail::linalg_matrix_view OutMat>
+constexpr void symmetric_matrix_product(InMat1 A, InMat2 B, Triangle t, OutMat C) {
+    symmetric_matrix_product(A, t, B, C);
+}
+
+/* C = E + A B with A symmetric; C may alias E. */
+template<detail::linalg_matrix_view InMat1, detail::linalg_triangle Triangle,
+         detail::linalg_matrix_view InMat2, detail::linalg_matrix_view InMat3,
+         detail::linalg_matrix_view OutMat>
+constexpr void symmetric_matrix_product(InMat1 A, Triangle, InMat2 B, InMat3 E, OutMat C) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), B.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), C.extent(0)) ||
+        !detail::linalg_same_extent(B.extent(1), C.extent(1)) ||
+        !detail::linalg_same_extent(E.extent(0), C.extent(0)) ||
+        !detail::linalg_same_extent(E.extent(1), C.extent(1))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mm_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        static_cast<size_t>(B.extent(1)),
+        [&](size_t i, size_t k) { return detail::linalg_selfadjoint_at<InMat1, Triangle, false>(A, i, k); },
+        [&](size_t k, size_t j) { return B(k, j); }, C,
+        [&](size_t i, size_t j) { return static_cast<typename OutMat::value_type>(E(i, j)); });
+}
+
+/* C = A B with A Hermitian. */
+template<detail::linalg_matrix_view InMat1, detail::linalg_triangle Triangle,
+         detail::linalg_matrix_view InMat2, detail::linalg_matrix_view OutMat>
+constexpr void hermitian_matrix_product(InMat1 A, Triangle, InMat2 B, OutMat C) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), B.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), C.extent(0)) ||
+        !detail::linalg_same_extent(B.extent(1), C.extent(1))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mm_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        static_cast<size_t>(B.extent(1)),
+        [&](size_t i, size_t k) { return detail::linalg_selfadjoint_at<InMat1, Triangle, true>(A, i, k); },
+        [&](size_t k, size_t j) { return B(k, j); }, C,
+        [](size_t, size_t) { return typename OutMat::value_type{}; });
+}
+
+/* C = E + A B with A Hermitian; C may alias E. */
+template<detail::linalg_matrix_view InMat1, detail::linalg_triangle Triangle,
+         detail::linalg_matrix_view InMat2, detail::linalg_matrix_view InMat3,
+         detail::linalg_matrix_view OutMat>
+constexpr void hermitian_matrix_product(InMat1 A, Triangle, InMat2 B, InMat3 E, OutMat C) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), B.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), C.extent(0)) ||
+        !detail::linalg_same_extent(B.extent(1), C.extent(1)) ||
+        !detail::linalg_same_extent(E.extent(0), C.extent(0)) ||
+        !detail::linalg_same_extent(E.extent(1), C.extent(1))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mm_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        static_cast<size_t>(B.extent(1)),
+        [&](size_t i, size_t k) { return detail::linalg_selfadjoint_at<InMat1, Triangle, true>(A, i, k); },
+        [&](size_t k, size_t j) { return B(k, j); }, C,
+        [&](size_t i, size_t j) { return static_cast<typename OutMat::value_type>(E(i, j)); });
+}
+
+/* C = A B with A triangular. */
+template<detail::linalg_matrix_view InMat1, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view OutMat>
+constexpr void triangular_matrix_product(InMat1 A, Triangle, Diagonal, InMat2 B, OutMat C) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), B.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), C.extent(0)) ||
+        !detail::linalg_same_extent(B.extent(1), C.extent(1))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mm_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        static_cast<size_t>(B.extent(1)),
+        [&](size_t i, size_t k) { return detail::linalg_triangular_at<InMat1, Triangle, Diagonal>(A, i, k); },
+        [&](size_t k, size_t j) { return B(k, j); }, C,
+        [](size_t, size_t) { return typename OutMat::value_type{}; });
+}
+
+/* C = A B with the triangle and diagonal tags after B. */
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_triangle Triangle, detail::linalg_diagonal Diagonal,
+         detail::linalg_matrix_view OutMat>
+constexpr void triangular_matrix_product(InMat1 A, InMat2 B, Triangle t, Diagonal d, OutMat C) {
+    triangular_matrix_product(A, t, d, B, C);
+}
+
+/* C = E + A B with A triangular; C may alias E. */
+template<detail::linalg_matrix_view InMat1, detail::linalg_triangle Triangle,
+         detail::linalg_diagonal Diagonal, detail::linalg_matrix_view InMat2,
+         detail::linalg_matrix_view InMat3, detail::linalg_matrix_view OutMat>
+constexpr void triangular_matrix_product(InMat1 A, Triangle, Diagonal, InMat2 B, InMat3 E, OutMat C) {
+    if (A.extent(0) != A.extent(1) || !detail::linalg_same_extent(A.extent(1), B.extent(0)) ||
+        !detail::linalg_same_extent(A.extent(0), C.extent(0)) ||
+        !detail::linalg_same_extent(B.extent(1), C.extent(1)) ||
+        !detail::linalg_same_extent(E.extent(0), C.extent(0)) ||
+        !detail::linalg_same_extent(E.extent(1), C.extent(1))) {
+        detail::linalg_contract_fail();
+    }
+    detail::linalg_mm_core(static_cast<size_t>(A.extent(0)), static_cast<size_t>(A.extent(1)),
+        static_cast<size_t>(B.extent(1)),
+        [&](size_t i, size_t k) { return detail::linalg_triangular_at<InMat1, Triangle, Diagonal>(A, i, k); },
+        [&](size_t k, size_t j) { return B(k, j); }, C,
+        [&](size_t i, size_t j) { return static_cast<typename OutMat::value_type>(E(i, j)); });
+}
+
+/* C = E + A B with the triangle tag after B (symmetric, hermitian, triangular). */
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_triangle Triangle, detail::linalg_matrix_view InMat3,
+         detail::linalg_matrix_view OutMat>
+constexpr void symmetric_matrix_product(InMat1 A, InMat2 B, Triangle t, InMat3 E, OutMat C) {
+    symmetric_matrix_product(A, t, B, E, C);
+}
+
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_triangle Triangle, detail::linalg_matrix_view InMat3,
+         detail::linalg_matrix_view OutMat>
+constexpr void hermitian_matrix_product(InMat1 A, InMat2 B, Triangle t, InMat3 E, OutMat C) {
+    hermitian_matrix_product(A, t, B, E, C);
+}
+
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_triangle Triangle, detail::linalg_diagonal Diagonal,
+         detail::linalg_matrix_view InMat3, detail::linalg_matrix_view OutMat>
+constexpr void triangular_matrix_product(InMat1 A, InMat2 B, Triangle t, Diagonal d, InMat3 E, OutMat C) {
+    triangular_matrix_product(A, t, d, B, E, C);
+}
+
+/* C = A B with A Hermitian and the triangle tag after B. */
+template<detail::linalg_matrix_view InMat1, detail::linalg_matrix_view InMat2,
+         detail::linalg_triangle Triangle, detail::linalg_matrix_view OutMat>
+constexpr void hermitian_matrix_product(InMat1 A, InMat2 B, Triangle t, OutMat C) {
+    hermitian_matrix_product(A, t, B, C);
 }
 
 } /* namespace linalg */
