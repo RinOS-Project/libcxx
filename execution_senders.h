@@ -776,6 +776,108 @@ constexpr bulk_sender<remove_cvref_t<S>, Shape, remove_cvref_t<F>> bulk(S&& s, S
     return {std::forward<S>(s), shape, std::forward<F>(f)};
 }
 
+/* ------------------------------------------------------------------ */
+/* Stop tokens and stop_when                                           */
+/* ------------------------------------------------------------------ */
+
+namespace detail {
+
+struct stop_state {
+    bool requested = false;
+};
+
+} /* namespace detail */
+
+/* stop_source owns the shared request state; stop_token observes it.  The
+ * source must outlive every token and every operation that holds one. */
+class stop_source {
+public:
+    constexpr stop_source() noexcept = default;
+    stop_source(const stop_source&) = delete;
+    stop_source& operator=(const stop_source&) = delete;
+
+    constexpr void request_stop() noexcept { state_.requested = true; }
+    constexpr bool stop_requested() const noexcept { return state_.requested; }
+
+    constexpr const detail::stop_state* state() const noexcept { return &state_; }
+
+private:
+    detail::stop_state state_{};
+};
+
+class stop_token {
+public:
+    constexpr stop_token() noexcept = default;
+    constexpr explicit stop_token(const stop_source& source) noexcept : state_(source.state()) {}
+
+    constexpr bool stop_requested() const noexcept {
+        return state_ != nullptr && state_->requested;
+    }
+
+private:
+    const detail::stop_state* state_ = nullptr;
+};
+
+namespace detail {
+
+template<class R>
+struct stop_when_receiver {
+    R receiver;
+    stop_token token;
+
+    template<class... Vs>
+    constexpr void set_value(Vs&&... vs) && {
+        execution::set_value(std::move(receiver), std::forward<Vs>(vs)...);
+    }
+
+    template<class E>
+    constexpr void set_error(E&& e) && {
+        execution::set_error(std::move(receiver), std::forward<E>(e));
+    }
+
+    constexpr void set_stopped() && {
+        execution::set_stopped(std::move(receiver));
+    }
+};
+
+} /* namespace detail */
+
+/* stop_when: if the token is already requested when the operation starts, the
+ * sender is not started and the receiver completes with set_stopped. */
+template<class S>
+struct stop_when_sender {
+    using sync_value_type = typename S::sync_value_type;
+
+    S sender;
+    stop_token token;
+
+    template<class R>
+    struct operation {
+        R receiver;
+        S sender;
+        stop_token token;
+
+        constexpr void start() noexcept {
+            if (token.stop_requested()) {
+                execution::set_stopped(std::move(receiver));
+                return;
+            }
+            auto op = execution::connect(std::move(sender), std::move(receiver));
+            execution::start(op);
+        }
+    };
+
+    template<class R>
+    constexpr operation<remove_cvref_t<R>> connect(R&& r) const {
+        return operation<remove_cvref_t<R>>{std::forward<R>(r), sender, token};
+    }
+};
+
+template<class S>
+constexpr stop_when_sender<remove_cvref_t<S>> stop_when(S&& s, stop_token token) {
+    return {std::forward<S>(s), token};
+}
+
 } /* namespace execution */
 } /* namespace std */
 
