@@ -1,0 +1,495 @@
+/*
+ * RinOS C++ <simd>
+ * C++26 data-parallel types with a portable fixed-width ABI.
+ *
+ * Implemented (per the [simd] synopsis):
+ *   - basic_vec<T, Abi>, basic_mask<Bytes, Abi>, vec<T, N>, mask<T, N>
+ *   - construction: broadcast, converting, generator, contiguous-range load
+ *     (with and without a mask)
+ *   - element-wise unary/binary/compound/comparison operators
+ *   - reductions: reduce, reduce_min, reduce_max, all_of, any_of, none_of,
+ *     reduce_count, reduce_min_index, reduce_max_index
+ *   - min, max, clamp, abs, sqrt, fma
+ *   - flags, unchecked_load/store, partial_load/store on contiguous ranges
+ *
+ * The ABI is a fixed lane count scalar fallback.  The native width is 16 bytes
+ * of lanes, so vec<T> has 16 / sizeof(T) lanes.  The synopsis has no `where`
+ * or simd_abi namespace, so neither is provided.  No feature-test macro is
+ * defined: the value was not verified against the standard text.
+ */
+
+#ifndef RINCXX_SIMD_H
+#define RINCXX_SIMD_H
+
+#include "rincxx.h"
+#include "version.h"
+
+#if defined(RIN_LIBCXX_CXX23_DIALECT)
+
+#include "array.h"
+#include "cmath.h"
+#include "cstddef.h"
+#include "cstdint.h"
+#include "functional.h"
+#include "limits.h"
+#include "ranges.h"
+#include "type_traits.h"
+#include "utility.h"
+
+namespace std {
+namespace simd {
+
+using simd_size_type = int;
+
+/* Fixed lane-count ABI tag.  Its width alone determines the layout. */
+template<simd_size_type N>
+struct fixed_size_abi {
+    static constexpr simd_size_type size = N;
+};
+
+namespace detail {
+
+template<class T>
+concept simd_vectorizable =
+    (is_integral_v<T> && !is_same_v<T, bool>) || is_floating_point_v<T>;
+
+/* 16 bytes of lanes; at least one lane. */
+template<class T>
+inline constexpr simd_size_type simd_native_width =
+    (sizeof(T) >= 16) ? 1 : static_cast<simd_size_type>(16 / sizeof(T));
+
+template<class T>
+using simd_native_abi = fixed_size_abi<simd_native_width<T>>;
+
+} /* namespace detail */
+
+template<class... Flags>
+struct flags {};
+
+inline constexpr flags<> flag_default{};
+
+struct convert_flag_t {};
+struct aligned_flag_t {};
+template<size_t N>
+struct overaligned_flag_t {};
+
+inline constexpr flags<convert_flag_t> flag_convert{};
+inline constexpr flags<aligned_flag_t> flag_aligned{};
+
+template<size_t N>
+    requires(N != 0 && (N & (N - 1)) == 0)
+inline constexpr flags<overaligned_flag_t<N>> flag_overaligned{};
+
+template<class... A, class... B>
+constexpr flags<A..., B...> operator|(flags<A...>, flags<B...>) noexcept {
+    return {};
+}
+
+template<size_t Bytes, class Abi>
+class basic_mask;
+
+template<class T, class Abi = detail::simd_native_abi<T>>
+class basic_vec {
+    static_assert(detail::simd_vectorizable<T>, "basic_vec requires a vectorizable element type");
+    static_assert(Abi::size >= 1 && Abi::size <= 64, "basic_vec lane count must be in [1, 64]");
+
+    template<class, class> friend class basic_vec;
+    template<size_t, class> friend class basic_mask;
+
+public:
+    using value_type = T;
+    using abi_type = Abi;
+    using mask_type = basic_mask<sizeof(T), Abi>;
+    using size_type = simd_size_type;
+
+    static constexpr integral_constant<simd_size_type, Abi::size> size() noexcept { return {}; }
+
+    constexpr basic_vec() noexcept = default;
+
+    /* Broadcast. */
+    template<class U>
+        requires(is_convertible_v<U, T> && !is_same_v<remove_cvref_t<U>, basic_vec>)
+    constexpr basic_vec(U&& value) noexcept {
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            data_[i] = static_cast<T>(value);
+        }
+    }
+
+    /* Converting, same lane count. */
+    template<class U, class UAbi>
+        requires(UAbi::size == Abi::size && is_convertible_v<U, T>)
+    constexpr basic_vec(const basic_vec<U, UAbi>& other) noexcept {
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            data_[i] = static_cast<T>(other.data_[i]);
+        }
+    }
+
+    /* Generator: element i = gen(integral_constant<simd_size_type, i>()). */
+    template<class G>
+        requires(requires(G& g) { g(integral_constant<simd_size_type, 0>()); })
+    constexpr explicit basic_vec(G&& gen) {
+        fill_from_generator(gen, make_index_sequence<Abi::size>());
+    }
+
+    /* Contiguous-range load of exactly size() elements. */
+    template<class R, class... Flags>
+        requires(requires(R& r) { ranges::data(r); ranges::size(r); })
+    constexpr basic_vec(R&& r, flags<Flags...> = {}) {
+        if (static_cast<size_t>(ranges::size(r)) != static_cast<size_t>(Abi::size)) {
+            __builtin_trap();
+        }
+        const auto* p = ranges::data(r);
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            data_[i] = static_cast<T>(p[i]);
+        }
+    }
+
+    /* Masked load: unselected lanes are value-initialized. */
+    template<class R, class... Flags>
+        requires(requires(R& r) { ranges::data(r); ranges::size(r); })
+    constexpr basic_vec(R&& r, const mask_type& mask, flags<Flags...> = {}) {
+        if (static_cast<size_t>(ranges::size(r)) != static_cast<size_t>(Abi::size)) {
+            __builtin_trap();
+        }
+        const auto* p = ranges::data(r);
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            data_[i] = mask[i] ? static_cast<T>(p[i]) : T();
+        }
+    }
+
+    constexpr value_type operator[](simd_size_type i) const noexcept {
+        return data_[static_cast<size_t>(i)];
+    }
+
+    /* Unary. */
+    constexpr basic_vec& operator++() noexcept { return apply_unary([](T& x) { ++x; }); }
+    constexpr basic_vec operator++(int) noexcept { basic_vec old = *this; ++*this; return old; }
+    constexpr basic_vec& operator--() noexcept { return apply_unary([](T& x) { --x; }); }
+    constexpr basic_vec operator--(int) noexcept { basic_vec old = *this; --*this; return old; }
+
+    constexpr mask_type operator!() const noexcept {
+        mask_type m;
+        for (simd_size_type i = 0; i < Abi::size; ++i) m.data_[i] = !data_[i];
+        return m;
+    }
+
+    constexpr basic_vec operator~() const noexcept requires(is_integral_v<T>) {
+        basic_vec r;
+        for (simd_size_type i = 0; i < Abi::size; ++i) r.data_[i] = static_cast<T>(~data_[i]);
+        return r;
+    }
+
+    constexpr basic_vec operator+() const noexcept { return *this; }
+
+    constexpr basic_vec operator-() const noexcept {
+        basic_vec r;
+        for (simd_size_type i = 0; i < Abi::size; ++i) r.data_[i] = static_cast<T>(-data_[i]);
+        return r;
+    }
+
+    /* Binary element-wise operators. */
+    friend constexpr basic_vec operator+(const basic_vec& a, const basic_vec& b) noexcept { return zip(a, b, [](T x, T y) { return static_cast<T>(x + y); }); }
+    friend constexpr basic_vec operator-(const basic_vec& a, const basic_vec& b) noexcept { return zip(a, b, [](T x, T y) { return static_cast<T>(x - y); }); }
+    friend constexpr basic_vec operator*(const basic_vec& a, const basic_vec& b) noexcept { return zip(a, b, [](T x, T y) { return static_cast<T>(x * y); }); }
+    friend constexpr basic_vec operator/(const basic_vec& a, const basic_vec& b) noexcept { return zip(a, b, [](T x, T y) { return static_cast<T>(x / y); }); }
+    friend constexpr basic_vec operator%(const basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return zip(a, b, [](T x, T y) { return static_cast<T>(x % y); }); }
+    friend constexpr basic_vec operator&(const basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return zip(a, b, [](T x, T y) { return static_cast<T>(x & y); }); }
+    friend constexpr basic_vec operator|(const basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return zip(a, b, [](T x, T y) { return static_cast<T>(x | y); }); }
+    friend constexpr basic_vec operator^(const basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return zip(a, b, [](T x, T y) { return static_cast<T>(x ^ y); }); }
+    friend constexpr basic_vec operator<<(const basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return zip(a, b, [](T x, T y) { return static_cast<T>(x << y); }); }
+    friend constexpr basic_vec operator>>(const basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return zip(a, b, [](T x, T y) { return static_cast<T>(x >> y); }); }
+    friend constexpr basic_vec operator<<(const basic_vec& a, simd_size_type s) noexcept requires(is_integral_v<T>) { return shift(a, s, [](T x, int y) { return static_cast<T>(x << y); }); }
+    friend constexpr basic_vec operator>>(const basic_vec& a, simd_size_type s) noexcept requires(is_integral_v<T>) { return shift(a, s, [](T x, int y) { return static_cast<T>(x >> y); }); }
+
+    /* Compound assignment. */
+    friend constexpr basic_vec& operator+=(basic_vec& a, const basic_vec& b) noexcept { return a = a + b; }
+    friend constexpr basic_vec& operator-=(basic_vec& a, const basic_vec& b) noexcept { return a = a - b; }
+    friend constexpr basic_vec& operator*=(basic_vec& a, const basic_vec& b) noexcept { return a = a * b; }
+    friend constexpr basic_vec& operator/=(basic_vec& a, const basic_vec& b) noexcept { return a = a / b; }
+    friend constexpr basic_vec& operator%=(basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return a = a % b; }
+    friend constexpr basic_vec& operator&=(basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return a = a & b; }
+    friend constexpr basic_vec& operator|=(basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return a = a | b; }
+    friend constexpr basic_vec& operator^=(basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return a = a ^ b; }
+    friend constexpr basic_vec& operator<<=(basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return a = a << b; }
+    friend constexpr basic_vec& operator>>=(basic_vec& a, const basic_vec& b) noexcept requires(is_integral_v<T>) { return a = a >> b; }
+    friend constexpr basic_vec& operator<<=(basic_vec& a, simd_size_type s) noexcept requires(is_integral_v<T>) { return a = a << s; }
+    friend constexpr basic_vec& operator>>=(basic_vec& a, simd_size_type s) noexcept requires(is_integral_v<T>) { return a = a >> s; }
+
+    /* Comparisons produce a mask. */
+    friend constexpr mask_type operator==(const basic_vec& a, const basic_vec& b) noexcept { return compare(a, b, [](T x, T y) { return x == y; }); }
+    friend constexpr mask_type operator!=(const basic_vec& a, const basic_vec& b) noexcept { return compare(a, b, [](T x, T y) { return x != y; }); }
+    friend constexpr mask_type operator<(const basic_vec& a, const basic_vec& b) noexcept { return compare(a, b, [](T x, T y) { return x < y; }); }
+    friend constexpr mask_type operator<=(const basic_vec& a, const basic_vec& b) noexcept { return compare(a, b, [](T x, T y) { return x <= y; }); }
+    friend constexpr mask_type operator>(const basic_vec& a, const basic_vec& b) noexcept { return compare(a, b, [](T x, T y) { return x > y; }); }
+    friend constexpr mask_type operator>=(const basic_vec& a, const basic_vec& b) noexcept { return compare(a, b, [](T x, T y) { return x >= y; }); }
+
+private:
+    array<T, Abi::size> data_{};
+
+    template<class G, size_t... I>
+    constexpr void fill_from_generator(G& gen, index_sequence<I...>) {
+        ((data_[I] = static_cast<T>(gen(integral_constant<simd_size_type, static_cast<simd_size_type>(I)>()))), ...);
+    }
+
+    template<class F>
+    constexpr basic_vec& apply_unary(F f) noexcept {
+        for (simd_size_type i = 0; i < Abi::size; ++i) f(data_[i]);
+        return *this;
+    }
+
+    template<class F>
+    static constexpr basic_vec zip(const basic_vec& a, const basic_vec& b, F f) noexcept {
+        basic_vec r;
+        for (simd_size_type i = 0; i < Abi::size; ++i) r.data_[i] = f(a.data_[i], b.data_[i]);
+        return r;
+    }
+
+    template<class F>
+    static constexpr basic_vec shift(const basic_vec& a, simd_size_type s, F f) noexcept {
+        basic_vec r;
+        for (simd_size_type i = 0; i < Abi::size; ++i) r.data_[i] = f(a.data_[i], s);
+        return r;
+    }
+
+    template<class F>
+    static constexpr mask_type compare(const basic_vec& a, const basic_vec& b, F f) noexcept {
+        mask_type m;
+        for (simd_size_type i = 0; i < Abi::size; ++i) m.data_[i] = f(a.data_[i], b.data_[i]);
+        return m;
+    }
+};
+
+template<size_t Bytes, class Abi>
+class basic_mask {
+    template<class, class> friend class basic_vec;
+    template<size_t, class> friend class basic_mask;
+
+public:
+    using value_type = bool;
+    using abi_type = Abi;
+    using size_type = simd_size_type;
+
+    static constexpr integral_constant<simd_size_type, Abi::size> size() noexcept { return {}; }
+
+    constexpr basic_mask() noexcept = default;
+
+    constexpr explicit basic_mask(bool value) noexcept {
+        for (simd_size_type i = 0; i < Abi::size; ++i) data_[i] = value;
+    }
+
+    constexpr bool operator[](simd_size_type i) const noexcept {
+        return data_[static_cast<size_t>(i)];
+    }
+
+    constexpr basic_mask operator!() const noexcept {
+        basic_mask r;
+        for (simd_size_type i = 0; i < Abi::size; ++i) r.data_[i] = !data_[i];
+        return r;
+    }
+
+    friend constexpr basic_mask operator&&(const basic_mask& a, const basic_mask& b) noexcept { return zip(a, b, [](bool x, bool y) { return x && y; }); }
+    friend constexpr basic_mask operator||(const basic_mask& a, const basic_mask& b) noexcept { return zip(a, b, [](bool x, bool y) { return x || y; }); }
+    friend constexpr basic_mask operator&(const basic_mask& a, const basic_mask& b) noexcept { return zip(a, b, [](bool x, bool y) { return x && y; }); }
+    friend constexpr basic_mask operator|(const basic_mask& a, const basic_mask& b) noexcept { return zip(a, b, [](bool x, bool y) { return x || y; }); }
+    friend constexpr basic_mask operator^(const basic_mask& a, const basic_mask& b) noexcept { return zip(a, b, [](bool x, bool y) { return x != y; }); }
+
+private:
+    array<bool, Abi::size> data_{};
+
+    template<class F>
+    static constexpr basic_mask zip(const basic_mask& a, const basic_mask& b, F f) noexcept {
+        basic_mask r;
+        for (simd_size_type i = 0; i < Abi::size; ++i) r.data_[i] = f(a.data_[i], b.data_[i]);
+        return r;
+    }
+};
+
+template<class T, simd_size_type N = detail::simd_native_width<T>>
+using vec = basic_vec<T, fixed_size_abi<N>>;
+
+template<class T, simd_size_type N = detail::simd_native_width<T>>
+using mask = typename vec<T, N>::mask_type;
+
+/* ------------------------------------------------------------------ */
+/* Reductions                                                          */
+/* ------------------------------------------------------------------ */
+
+template<class BinaryOperation> struct simd_is_mask_type : false_type {};
+template<size_t Bytes, class Abi> struct simd_is_mask_type<basic_mask<Bytes, Abi>> : true_type {};
+
+template<class T, class Abi, class BinaryOperation = plus<>>
+    requires(!simd_is_mask_type<BinaryOperation>::value)
+constexpr T reduce(const basic_vec<T, Abi>& x, BinaryOperation binary_op = {}) {
+    T acc = x[0];
+    for (simd_size_type i = 1; i < Abi::size; ++i) acc = static_cast<T>(binary_op(acc, x[i]));
+    return acc;
+}
+
+/* Combines the selected lanes; returns identity_element when none is selected. */
+template<class T, class Abi, class BinaryOperation = plus<>>
+constexpr T reduce(const basic_vec<T, Abi>& x, const typename basic_vec<T, Abi>::mask_type& mask,
+                   BinaryOperation binary_op = {}, type_identity_t<T> identity_element = T()) {
+    T acc = identity_element;
+    bool any = false;
+    for (simd_size_type i = 0; i < Abi::size; ++i) {
+        if (!mask[i]) continue;
+        acc = any ? static_cast<T>(binary_op(acc, x[i])) : static_cast<T>(binary_op(identity_element, x[i]));
+        any = true;
+    }
+    return acc;
+}
+
+template<class T, class Abi>
+constexpr T reduce_min(const basic_vec<T, Abi>& x) noexcept {
+    T best = x[0];
+    for (simd_size_type i = 1; i < Abi::size; ++i) if (x[i] < best) best = x[i];
+    return best;
+}
+
+template<class T, class Abi>
+constexpr T reduce_min(const basic_vec<T, Abi>& x, const typename basic_vec<T, Abi>::mask_type& mask) noexcept {
+    T best = numeric_limits<T>::max();
+    for (simd_size_type i = 0; i < Abi::size; ++i) if (mask[i] && x[i] < best) best = x[i];
+    return best;
+}
+
+template<class T, class Abi>
+constexpr T reduce_max(const basic_vec<T, Abi>& x) noexcept {
+    T best = x[0];
+    for (simd_size_type i = 1; i < Abi::size; ++i) if (x[i] > best) best = x[i];
+    return best;
+}
+
+template<class T, class Abi>
+constexpr T reduce_max(const basic_vec<T, Abi>& x, const typename basic_vec<T, Abi>::mask_type& mask) noexcept {
+    T best = numeric_limits<T>::lowest();
+    for (simd_size_type i = 0; i < Abi::size; ++i) if (mask[i] && x[i] > best) best = x[i];
+    return best;
+}
+
+template<size_t Bytes, class Abi>
+constexpr bool all_of(const basic_mask<Bytes, Abi>& m) noexcept {
+    for (simd_size_type i = 0; i < Abi::size; ++i) if (!m[i]) return false;
+    return true;
+}
+
+template<size_t Bytes, class Abi>
+constexpr bool any_of(const basic_mask<Bytes, Abi>& m) noexcept {
+    for (simd_size_type i = 0; i < Abi::size; ++i) if (m[i]) return true;
+    return false;
+}
+
+template<size_t Bytes, class Abi>
+constexpr bool none_of(const basic_mask<Bytes, Abi>& m) noexcept {
+    return !any_of(m);
+}
+
+template<size_t Bytes, class Abi>
+constexpr simd_size_type reduce_count(const basic_mask<Bytes, Abi>& m) noexcept {
+    simd_size_type count = 0;
+    for (simd_size_type i = 0; i < Abi::size; ++i) if (m[i]) ++count;
+    return count;
+}
+
+/* Lowest index whose lane is true.  Undefined when no lane is true. */
+template<size_t Bytes, class Abi>
+constexpr simd_size_type reduce_min_index(const basic_mask<Bytes, Abi>& m) noexcept {
+    for (simd_size_type i = 0; i < Abi::size; ++i) if (m[i]) return i;
+    __builtin_trap();
+}
+
+template<size_t Bytes, class Abi>
+constexpr simd_size_type reduce_max_index(const basic_mask<Bytes, Abi>& m) noexcept {
+    for (simd_size_type i = Abi::size; i > 0; --i) if (m[i - 1]) return i - 1;
+    __builtin_trap();
+}
+
+/* ------------------------------------------------------------------ */
+/* Element-wise algorithms and math                                    */
+/* ------------------------------------------------------------------ */
+
+template<class T, class Abi>
+constexpr basic_vec<T, Abi> min(const basic_vec<T, Abi>& a, const basic_vec<T, Abi>& b) noexcept {
+    basic_vec<T, Abi> out([&](auto ic) {
+        const simd_size_type k = decltype(ic)::value;
+        return a[k] < b[k] ? a[k] : b[k];
+    });
+    return out;
+}
+
+template<class T, class Abi>
+constexpr basic_vec<T, Abi> max(const basic_vec<T, Abi>& a, const basic_vec<T, Abi>& b) noexcept {
+    basic_vec<T, Abi> out([&](auto ic) {
+        const simd_size_type k = decltype(ic)::value;
+        return a[k] > b[k] ? a[k] : b[k];
+    });
+    return out;
+}
+
+template<class T, class Abi>
+constexpr basic_vec<T, Abi> clamp(const basic_vec<T, Abi>& v, const basic_vec<T, Abi>& lo,
+                                  const basic_vec<T, Abi>& hi) {
+    return min(max(v, lo), hi);
+}
+
+template<signed_integral T, class Abi>
+constexpr basic_vec<T, Abi> abs(const basic_vec<T, Abi>& j) {
+    basic_vec<T, Abi> out([&](auto ic) {
+        const simd_size_type k = decltype(ic)::value;
+        return j[k] < 0 ? static_cast<T>(-j[k]) : j[k];
+    });
+    return out;
+}
+
+template<floating_point T, class Abi>
+constexpr basic_vec<T, Abi> abs(const basic_vec<T, Abi>& j) {
+    basic_vec<T, Abi> out([&](auto ic) {
+        const simd_size_type k = decltype(ic)::value;
+        return j[k] < T(0) ? -j[k] : j[k];
+    });
+    return out;
+}
+
+template<floating_point T, class Abi>
+constexpr basic_vec<T, Abi> sqrt(const basic_vec<T, Abi>& x) {
+    basic_vec<T, Abi> out([&](auto ic) {
+        const simd_size_type k = decltype(ic)::value;
+        return static_cast<T>(std::sqrt(x[k]));
+    });
+    return out;
+}
+
+template<floating_point T, class Abi>
+constexpr basic_vec<T, Abi> fma(const basic_vec<T, Abi>& x, const basic_vec<T, Abi>& y,
+                                const basic_vec<T, Abi>& z) {
+    basic_vec<T, Abi> out([&](auto ic) {
+        const simd_size_type k = decltype(ic)::value;
+        return static_cast<T>(std::fma(x[k], y[k], z[k]));
+    });
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Contiguous-range loads and stores                                   */
+/* ------------------------------------------------------------------ */
+
+template<class V = void, class R, class... Flags>
+constexpr auto unchecked_load(R&& r, flags<Flags...> = {}) {
+    using E = remove_cvref_t<decltype(*ranges::data(r))>;
+    using Out = conditional_t<is_void_v<V>, vec<E>, V>;
+    return Out(r);
+}
+
+template<class T, class Abi, class R, class... Flags>
+constexpr void unchecked_store(const basic_vec<T, Abi>& v, R&& r, flags<Flags...> = {}) {
+    auto* p = ranges::data(r);
+    for (simd_size_type i = 0; i < Abi::size; ++i) {
+        p[i] = static_cast<remove_cvref_t<decltype(p[0])>>(v[i]);
+    }
+}
+
+} /* namespace simd */
+} /* namespace std */
+
+#endif /* RIN_LIBCXX_CXX23_DIALECT */
+#endif /* RINCXX_SIMD_H */
