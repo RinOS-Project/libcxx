@@ -28,6 +28,8 @@
 #if defined(RIN_LIBCXX_CXX23_DIALECT)
 
 #include "array.h"
+#include "complex.h"
+#include "bitset.h"
 #include "cmath.h"
 #include "cstddef.h"
 #include "cstdint.h"
@@ -89,9 +91,28 @@ constexpr flags<A..., B...> operator|(flags<A...>, flags<B...>) noexcept {
 template<size_t Bytes, class Abi>
 class basic_mask;
 
+/* Complex element types: the real part of basic_vec<complex<F>, Abi> is a
+ * basic_vec<F, Abi>.  Other element types name an unused placeholder that the
+ * complex-only members never instantiate. */
+template<class T>
+struct simd_real_of {
+    using type = void;
+};
+
+template<class F>
+struct simd_real_of<complex<F>> {
+    using type = F;
+};
+
+template<class T>
+struct simd_is_complex : false_type {};
+
+template<class F>
+struct simd_is_complex<complex<F>> : bool_constant<is_floating_point_v<F>> {};
+
 template<class T, class Abi = detail::simd_native_abi<T>>
 class basic_vec {
-    static_assert(detail::simd_vectorizable<T>, "basic_vec requires a vectorizable element type");
+    static_assert(detail::simd_vectorizable<T> || simd_is_complex<T>::value, "basic_vec requires a vectorizable element type");
     static_assert(Abi::size >= 1 && Abi::size <= 64, "basic_vec lane count must be in [1, 64]");
 
     template<class, class> friend class basic_vec;
@@ -160,6 +181,45 @@ public:
 
     constexpr value_type operator[](simd_size_type i) const noexcept {
         return data_[static_cast<size_t>(i)];
+    }
+
+    /* Complex element types: real and imaginary parts, the [simd.overview]
+     * accessors and the (reals, imags) constructor. */
+    using real_type = basic_vec<typename simd_real_of<T>::type, Abi>;
+
+    constexpr basic_vec(const real_type& reals, const real_type& imags = {}) noexcept
+        requires(simd_is_complex<T>::value) {
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            data_[i] = T(reals[i], imags[i]);
+        }
+    }
+
+    constexpr real_type real() const noexcept requires(simd_is_complex<T>::value) {
+        real_type out([&](auto ic) {
+            constexpr simd_size_type k = decltype(ic)::value;
+            return data_[k].real();
+        });
+        return out;
+    }
+
+    constexpr real_type imag() const noexcept requires(simd_is_complex<T>::value) {
+        real_type out([&](auto ic) {
+            constexpr simd_size_type k = decltype(ic)::value;
+            return data_[k].imag();
+        });
+        return out;
+    }
+
+    constexpr void real(const real_type& v) noexcept requires(simd_is_complex<T>::value) {
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            data_[i] = T(v[i], data_[i].imag());
+        }
+    }
+
+    constexpr void imag(const real_type& v) noexcept requires(simd_is_complex<T>::value) {
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            data_[i] = T(data_[i].real(), v[i]);
+        }
     }
 
     /* Unary. */
@@ -278,6 +338,49 @@ public:
         for (simd_size_type i = 0; i < Abi::size; ++i) data_[i] = value;
     }
 
+    /* [simd.mask.ctor]: conversion from a mask of the same lane count. */
+    template<size_t UBytes, class UAbi>
+        requires(UAbi::size == Abi::size)
+    constexpr explicit basic_mask(const basic_mask<UBytes, UAbi>& other) noexcept {
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            data_[i] = other.data_[i];
+        }
+    }
+
+    /* [simd.mask.ctor]: generator; each lane is gen(integral_constant<i>). */
+    template<class G>
+        requires(is_same_v<decltype(declval<G&>()(integral_constant<simd_size_type, 0>())), bool>)
+    constexpr explicit basic_mask(G&& gen) {
+        fill_from_generator(gen, make_index_sequence<Abi::size>());
+    }
+
+    /* [simd.mask.ctor]: from a bitset with one bit per lane. */
+    template<class T>
+        requires(is_same_v<T, bitset<Abi::size>>)
+    constexpr basic_mask(const T& b) noexcept {
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            data_[i] = b[static_cast<size_t>(i)];
+        }
+    }
+
+    /* [simd.mask.ctor]: from an unsigned bit pattern; lanes past the value's
+     * bit width are false. */
+    template<class T>
+        requires(is_integral_v<T> && is_unsigned_v<T> && !is_same_v<T, bool>)
+    constexpr explicit basic_mask(T val) noexcept {
+        for (simd_size_type i = 0; i < Abi::size; ++i) {
+            const bool in_range = static_cast<size_t>(i) < static_cast<size_t>(numeric_limits<T>::digits);
+            data_[i] = in_range && ((static_cast<T>(val >> i) & static_cast<T>(1)) != 0);
+        }
+    }
+
+private:
+    template<class G, size_t... I>
+    constexpr void fill_from_generator(G& gen, index_sequence<I...>) {
+        ((data_[I] = static_cast<bool>(gen(integral_constant<simd_size_type, static_cast<simd_size_type>(I)>()))), ...);
+    }
+
+public:
     constexpr bool operator[](simd_size_type i) const noexcept {
         return data_[static_cast<size_t>(i)];
     }
