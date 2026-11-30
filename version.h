@@ -285,6 +285,8 @@
  * monadic operations are enabled. */
 #define __cpp_lib_optional                  201606L
 #endif
+/* P0220R1: std::pmr resources, polymorphic_allocator, and the default resource. */
+#define __cpp_lib_memory_resource           201603L
 #define __cpp_lib_not_fn                    201603L
 #define __cpp_lib_default_searcher           201603L
 #define __cpp_lib_boyer_moore_searcher        201603L

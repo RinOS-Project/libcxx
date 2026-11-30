@@ -106,11 +106,18 @@ namespace __detail {
 
 class new_delete_resource_impl final : public memory_resource {
 protected:
+    /* [mem.res.global]: alignments the default allocation already satisfies use the
+     * unaligned operators; only stricter alignments use the aligned forms. */
     void* do_allocate(size_t bytes, size_t alignment) override {
+        if (alignment <= alignof(max_align_t)) return ::operator new(bytes);
         return ::operator new(bytes, align_val_t(alignment));
     }
 
     void do_deallocate(void* pointer, size_t, size_t alignment) noexcept override {
+        if (alignment <= alignof(max_align_t)) {
+            ::operator delete(pointer);
+            return;
+        }
         ::operator delete(pointer, align_val_t(alignment));
     }
 
