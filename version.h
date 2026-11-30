@@ -285,6 +285,10 @@
  * monadic operations are enabled. */
 #define __cpp_lib_optional                  201606L
 #endif
+/* P0053R7: std::basic_syncbuf and std::basic_osyncstream. */
+#if __cplusplus >= 202002L
+#define __cpp_lib_syncbuf                   201803L
+#endif
 /* P0220R1: std::pmr resources, polymorphic_allocator, and the default resource. */
 #define __cpp_lib_memory_resource           201603L
 #define __cpp_lib_not_fn                    201603L
