@@ -218,8 +218,8 @@ private:
         source.init();
     }
 
-    template<typename InputIt>
-    void build_range(InputIt first, InputIt last) {
+    template<typename InputIt, typename Sentinel>
+    void build_range(InputIt first, Sentinel last) {
 #if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
         try {
 #endif
