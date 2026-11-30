@@ -928,7 +928,11 @@ public:
              typename = decltype(::std::begin(declval<Range&>())),
              typename = decltype(::std::end(declval<Range&>()))>
     basic_string& assign_range(Range&& range) {
-        return assign(::std::begin(range), ::std::end(range));
+        clear();
+        auto first = ::std::begin(range);
+        auto last = ::std::end(range);
+        for (; first != last; ++first) push_back(static_cast<value_type>(*first));
+        return *this;
     }
 #endif
 
