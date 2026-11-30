@@ -230,6 +230,13 @@ namespace std {
 class ios_base;
 class locale;
 
+/* One list of the regions whose UTF-8 locale names are accepted.  The numeric
+ * profile for each region is selected in __num_punct_detail::profile_for_name(). */
+namespace __locale_catalog {
+static constexpr const char* regional_utf8_regions[] = {
+    "en_US", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_BR", "ja_JP"};
+} /* namespace __locale_catalog */
+
 template<typename Facet>
 const Facet& use_facet(const locale& value);
 
@@ -555,12 +562,9 @@ private:
     }
 
     static bool _regional_utf8_name(const char* name) noexcept {
-        static constexpr const char* regions[] = {
-            "en_US", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_BR",
-            "ja_JP"};
         static constexpr const char* suffixes[] = {
             ".UTF-8", ".UTF8", ".utf8"};
-        for (const char* region : regions) {
+        for (const char* region : __locale_catalog::regional_utf8_regions) {
             for (const char* suffix : suffixes) {
                 char candidate[32] = {};
                 size_t index = 0u;
