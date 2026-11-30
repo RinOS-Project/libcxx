@@ -322,6 +322,8 @@ constexpr directory_options& operator&=(directory_options& a,
 /* forward declaration */
 class path;
 path operator/(const path& lhs, const path& rhs);
+inline bool operator==(const path& lhs, const path& rhs) noexcept;
+inline bool operator!=(const path& lhs, const path& rhs) noexcept;
 
 namespace detail {
 template<typename CharT, typename Traits, typename Allocator>
@@ -3800,6 +3802,8 @@ inline bool copy_staging_path(const path& destination, char* output,
                               size_t capacity, error_code& ec) noexcept;
 inline void copy_discard_staging_path(const char* staging,
                                       error_code& ec) noexcept;
+inline void copy_discard_staging_at(int parent_fd, const char* staging_leaf,
+                                    error_code& ec) noexcept;
 inline bool copy_publish_staged_path(const char* staging, const char* to,
                                      unsigned int replacement,
                                      long source_mtime, error_code& ec,
