@@ -10221,7 +10221,7 @@ class adjacent_transform_view
         constexpr iterator(I current, Function* function)
             : current_(std::move(current)), function_(function) {}
 
-        constexpr iterator(iterator<false> other)
+        constexpr iterator(iterator<!Const> other)
             requires Const && convertible_to<iterator_t<V>, I>
             : current_(std::move(other.current_)),
               function_(other.function_) {}
