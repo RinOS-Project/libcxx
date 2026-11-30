@@ -2180,7 +2180,7 @@ static const ignore_t ignore = ignore_t();
  * ═══════════════════════════════════════════════════════════════*/
 
 template<typename... Types>
-tuple<Types&&...> forward_as_tuple(Types&&... args) noexcept {
+constexpr tuple<Types&&...> forward_as_tuple(Types&&... args) noexcept {
     return tuple<Types&&...>(std::forward<Types>(args)...);
 }
 
