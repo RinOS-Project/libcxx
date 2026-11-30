@@ -3207,7 +3207,8 @@ private:
         }
         for (size_t index = 0u; index < 4u; ++index)
             output.field[index] = index < count
-                ? fields[index] : money_base::none;
+                ? fields[index]
+                : static_cast<char>(money_base::none);
         return output;
     }
 

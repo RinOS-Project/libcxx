@@ -3521,7 +3521,7 @@ inline uintmax_t remove_all_at(int parent_fd, const char* name,
                 return remove_all_failure(ec, saved_errno);
             }
         } else {
-            RinPathAtFileIdentityV1 identity = {0};
+            RinPathAtFileIdentityV1 identity = {};
             if (rin_fgetidentity(pinned_fd, &identity) != 0) {
                 saved_errno = errno;
                 (void)close(pinned_fd);
@@ -3550,7 +3550,7 @@ inline uintmax_t remove_all_at(int parent_fd, const char* name,
     }
 
     struct stat directory_status;
-    RinPathAtFileIdentityV1 directory_identity = {0};
+    RinPathAtFileIdentityV1 directory_identity = {};
     if (fstat(directory_fd, &directory_status) != 0) {
         saved_errno = errno;
         (void)close(directory_fd);
@@ -3671,7 +3671,7 @@ inline uintmax_t remove_all(const path& p, error_code& ec) noexcept {
         return detail::remove_all_failure(ec, errno);
     }
 
-    RinPathAtFileIdentityV1 parent_identity = {0};
+    RinPathAtFileIdentityV1 parent_identity = {};
     if (rin_fgetidentity(parent_fd, &parent_identity) != 0) {
         const int saved_errno = errno;
         (void)close(parent_fd);
