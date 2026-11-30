@@ -196,6 +196,11 @@
 /* P2542R8: views::concat supports variadic ranges, category-aware iterators,
  * const iteration, sized operations, and borrowed-range propagation. */
 #define __cpp_lib_ranges_concat                 202403L
+/* P2846R6: ranges::reserve_hint. Its surface in ranges.h and vector.h is
+ * gated on the same C++26 opt-in. */
+#if __cplusplus > 202302L || defined(RIN_ENABLE_CXX26_RANGES_RESERVE_HINT)
+#define __cpp_lib_ranges_reserve_hint          202502L
+#endif
 #define __cpp_lib_associative_heterogeneous_erasure 202110L
 #define __cpp_lib_optional                    202110L
 #define __cpp_lib_expected                    202211L
