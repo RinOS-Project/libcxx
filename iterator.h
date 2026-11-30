@@ -324,9 +324,15 @@ struct has_adl_iter_move : false_type {};
 template<typename I>
 struct has_adl_iter_move<I, void_t<
     decltype(adl_iter_move(declval<I&>()))>> : true_type {};
+
+/* The value a prvalue dereference yields; an lvalue dereference is moved. */
+template<typename D>
+using iter_move_result_t = conditional_t<is_lvalue_reference<D>::value,
+                                        remove_reference_t<D>&&, D>;
 } /* namespace detail */
 
 inline namespace __cpo {
+
 struct iter_move_fn {
     template<typename I,
              enable_if_t<detail::has_adl_iter_move<I>::value, int> = 0>
@@ -340,13 +346,14 @@ struct iter_move_fn {
     template<typename I,
              enable_if_t<!detail::has_adl_iter_move<I>::value, int> = 0>
     constexpr auto operator()(I&& value) const
-        noexcept(noexcept(static_cast<remove_reference_t<decltype(
-            *static_cast<I&&>(value))>&&>(*static_cast<I&&>(value))))
-        -> decltype(static_cast<remove_reference_t<decltype(
-            *static_cast<I&&>(value))>&&>(*static_cast<I&&>(value)))
+        noexcept(noexcept(static_cast<detail::iter_move_result_t<decltype(
+            *static_cast<I&&>(value))>>(*static_cast<I&&>(value))))
+        -> detail::iter_move_result_t<decltype(*static_cast<I&&>(value))>
     {
-        return static_cast<remove_reference_t<decltype(
-            *static_cast<I&&>(value))>&&>(*static_cast<I&&>(value));
+        /* A prvalue dereference is returned by value; only an lvalue dereference is
+         * moved, so no rvalue reference to a temporary escapes. */
+        return static_cast<detail::iter_move_result_t<decltype(
+            *static_cast<I&&>(value))>>(*static_cast<I&&>(value));
     }
 };
 inline constexpr iter_move_fn iter_move{};

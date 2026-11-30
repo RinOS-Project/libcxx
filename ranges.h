@@ -9325,8 +9325,9 @@ public:
     constexpr auto reserve_hint() requires approximately_sized_range<V> {
         const difference_type hint = static_cast<difference_type>(
             ranges::reserve_hint(base_));
+        /* ceil(hint / step_) without the helper, which is scoped to the iterator. */
         return static_cast<make_unsigned_t<difference_type>>(
-            div_ceil(hint, step_));
+            hint / step_ + (hint % step_ != 0 ? 1 : 0));
     }
     constexpr auto reserve_hint() const
         requires approximately_sized_range<const V> {
@@ -9336,7 +9337,7 @@ public:
         const const_difference_type step =
             static_cast<const_difference_type>(step_);
         return static_cast<make_unsigned_t<const_difference_type>>(
-            div_ceil(hint, step));
+            hint / step + (hint % step != 0 ? 1 : 0));
     }
 #endif
 };
