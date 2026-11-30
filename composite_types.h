@@ -150,7 +150,7 @@ public:
     template<class... Args>
     explicit indirect(allocator_arg_t, const Allocator& alloc, in_place_t,
                        Args&&... args)
-        requires is_constructible<T, Args...>::value
+        requires (is_constructible<T, Args...>::value)
         : alloc_(alloc), pointer_(create(alloc_, std::forward<Args>(args)...)),
           engaged_(true) {}
 
@@ -164,7 +164,7 @@ public:
     template<class I, class... Args>
     explicit indirect(allocator_arg_t, const Allocator& alloc, in_place_t,
                        initializer_list<I> values, Args&&... args)
-        requires is_constructible<T, initializer_list<I>&, Args...>::value
+        requires (is_constructible<T, initializer_list<I>&, Args...>::value)
         : alloc_(alloc),
           pointer_(create(alloc_, values, std::forward<Args>(args)...)),
           engaged_(true) {}
