@@ -351,12 +351,12 @@ public:
 private:
     string_type pathname_;
 
-    /* RinOS defines an initial `//` as a root-name when it is the whole path
-     * or is followed by a root-directory separator. */
+    /* Exactly two leading slashes form a POSIX root-name, whether or not a name follows.
+     * Three or more leading slashes are a single root-directory instead. */
     static size_t root_name_length(const char* value,
                                    size_t length) noexcept {
         return length >= 2u && value[0] == '/' && value[1] == '/' &&
-                       (length == 2u || value[2] == '/')
+                       (length == 2u || value[2] != '/')
             ? 2u : 0u;
     }
 
@@ -1124,9 +1124,10 @@ public:
             if (pos_ >= end_) return *this;
             const size_t root_name = p_->root_name_length();
             if (pos_ == 0u && root_name != 0u) {
-                pos_ = root_name < end_ &&
-                       p_->pathname_[root_name] == '/'
-                    ? root_name : end_;
+                /* The root-name is followed by a name, not a separator, so the next
+                 * element starts after any separators that follow it. */
+                pos_ = root_name < end_
+                    ? skip_separators(p_, root_name, end_) : end_;
                 return *this;
             }
             size_t next = p_->pathname_.find('/', pos_);
@@ -1169,9 +1170,7 @@ public:
             while (cursor > 0u && p_->pathname_[cursor - 1u] != '/')
                 --cursor;
             if (root_name != 0u && cursor < root_name) {
-                pos_ = root_name < end_ &&
-                       p_->pathname_[root_name] == '/'
-                    ? root_name : 0u;
+                pos_ = 0u;
                 return *this;
             }
             if (root_name == 0u && !p_->pathname_.empty() &&
