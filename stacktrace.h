@@ -571,16 +571,19 @@ public:
     friend strong_ordering operator<=>
         (const basic_stacktrace& left,
          const basic_stacktrace<Allocator2>& right) noexcept {
-        if (left.size() < right.size()) return strong_ordering::less;
-        if (left.size() > right.size()) return strong_ordering::greater;
+        /* Lexicographic: compare common elements first, then length. */
         const_iterator left_entry = left.begin();
         typename basic_stacktrace<Allocator2>::const_iterator right_entry =
             right.begin();
-        for (size_type index = 0; index < left.size(); ++index) {
+        const size_type common = left.size() < right.size()
+            ? left.size() : right.size();
+        for (size_type index = 0; index < common; ++index) {
             const strong_ordering order = left_entry[index] <=>
                                           right_entry[index];
             if (order != strong_ordering::equal) return order;
         }
+        if (left.size() < right.size()) return strong_ordering::less;
+        if (left.size() > right.size()) return strong_ordering::greater;
         return strong_ordering::equal;
     }
 
