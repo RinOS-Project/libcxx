@@ -57,7 +57,21 @@ class barrier {
     atomic<ptrdiff_t> remaining_;
     atomic<unsigned long long> phase_;
     alignas(int) mutable unsigned int wake_word_;
+    /* Serializes arrivals with phase completion.  Without it an arrival
+     * could read phase N, lose the race to the last arrival of phase N, and
+     * decrement the count of phase N+1 while holding a phase-N token. */
+    unsigned int arrival_lock_;
     CompletionFunction completion_;
+
+    void lock_arrivals() noexcept {
+        while (__atomic_exchange_n(&arrival_lock_, 1U, __ATOMIC_ACQUIRE) != 0U) {
+            (void)syscall(SYS_sched_yield);
+        }
+    }
+
+    void unlock_arrivals() noexcept {
+        __atomic_store_n(&arrival_lock_, 0U, __ATOMIC_RELEASE);
+    }
 
     unsigned int* wake_address() const noexcept {
         return const_cast<unsigned int*>(&wake_word_);
@@ -76,12 +90,13 @@ class barrier {
                 0x7fffffff, NULL, NULL, 0);
     }
 
-    void complete_phase() noexcept {
+    /* Caller holds arrival_lock_.  The completion function runs inside the
+     * critical section, so it must not call arrive() or arrive_and_drop(). */
+    void complete_phase_locked() noexcept {
         completion_();
         remaining_.store(expected_.load(memory_order_acquire),
                          memory_order_relaxed);
         phase_.fetch_add(1, memory_order_release);
-        publish_wake();
     }
 
 public:
@@ -108,7 +123,7 @@ public:
     /* コンストラクタ */
     explicit barrier(ptrdiff_t expected, CompletionFunction f = CompletionFunction())
         : expected_(expected), remaining_(expected), phase_(0), wake_word_(0),
-          completion_(std::move(f)) {}
+          arrival_lock_(0), completion_(std::move(f)) {}
 
     /* デストラクタ */
     ~barrier() = default;
@@ -117,20 +132,33 @@ public:
     barrier(const barrier&) = delete;
     barrier& operator=(const barrier&) = delete;
 
-    /* arrive - 到着を報告してトークンを返す */
+    /* arrive - 到着を報告してトークンを返す。フェーズ番号の取得と到着カウントは
+     * arrival_lock_ の下で同じフェーズ遷移に対して直列化する。 */
     [[nodiscard]]
     arrival_token arrive(ptrdiff_t n = 1) noexcept {
+        return arrive_impl(n, false);
+    }
+
+private:
+    arrival_token arrive_impl(ptrdiff_t n, bool drop) noexcept {
+        lock_arrivals();
+        if (drop)
+            expected_.fetch_sub(1, memory_order_acq_rel);
         const unsigned long long current_phase =
             phase_.load(memory_order_acquire);
         const ptrdiff_t old_remaining =
             remaining_.fetch_sub(n, memory_order_acq_rel);
+        const bool completed = old_remaining == n;
+        if (completed)
+            complete_phase_locked();
+        unlock_arrivals();
 
-        if (old_remaining == n)
-            complete_phase();
-
+        if (completed)
+            publish_wake();
         return arrival_token(current_phase);
     }
 
+public:
     /* wait - 指定フェーズが完了するまで待機 (futexブロッキング) */
     void wait(arrival_token&& token) const noexcept {
         while (phase_.load(memory_order_acquire) == token.phase_) {
@@ -154,8 +182,7 @@ public:
 
     /* arrive_and_drop - 参加者数を減らして到着 */
     void arrive_and_drop() noexcept {
-        expected_.fetch_sub(1, memory_order_acq_rel);
-        (void)arrive();
+        (void)arrive_impl(1, true);
     }
 };
 
