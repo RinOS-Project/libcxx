@@ -306,7 +306,7 @@ class flat_set {
     using const_reference = const value_type &;
     using const_iterator = typename KeyContainer::const_iterator;
     using iterator = const_iterator;
-    using const_reverse_iterator = reverse_iterator<const_iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
     using reverse_iterator = const_reverse_iterator;
     static_assert(is_same<typename KeyContainer::value_type, Key>::value,
                   "flat_set Key must match KeyContainer::value_type");

@@ -215,7 +215,7 @@ static size_t count_frames(size_t skip, size_t limit) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-static size_t capture(stacktrace_entry* entries, size_t capacity,
+[[maybe_unused]] static size_t capture(stacktrace_entry* entries, size_t capacity,
                       size_t skip) {
     capture_state state = { entries, capacity, skip, 0u, false };
     const _Unwind_Reason_Code reason =
