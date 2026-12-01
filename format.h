@@ -1117,7 +1117,8 @@ struct int_formatter {
             for (int index = 0; index < prefix_size; ++index) {
                 *out++ = prefix[index];
             }
-            for (size_t index = 0u; index < zero_count; ++index) *out++ = '0';
+            /* The zero padding is emitted by format_write_grouped_digits
+             * below, together with the digits. */
         } else if (align_ == '=') {
             for (int index = 0; index < prefix_size; ++index) {
                 *out++ = prefix[index];
@@ -2980,7 +2981,7 @@ using wformat_args = basic_format_args<wformat_context>;
  * make_format_args
  * ═══════════════════════════════════════════════════════════════*/
 
-template<typename Context, typename... Args>
+template<typename Context = format_context, typename... Args>
 auto make_format_args(Args&&... args) {
     if constexpr (is_same_v<Context, wformat_context>) {
         return array<wide_format_arg, sizeof...(Args)>{
