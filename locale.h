@@ -3307,8 +3307,13 @@ inline locale::locale(const char* name) : name_("C"), facets_(nullptr) {
         }
         freelocale(selected);
     }
+    /* A named locale reports the name it was constructed with (so an alias
+     * such as "C.UTF8" round-trips through name()); the environment-derived
+     * locale reports the canonical name of its single category, or "*" when
+     * the categories differ. */
     const string public_name = composite_environment ? string("*")
-                                                     : string(canonical);
+                               : from_environment    ? string(canonical)
+                                                     : string(name);
     name_ = public_name;
     if (!composite_environment && _text_equal(canonical, "C")) return;
     const char* facet_locale_name = composite_environment ? name : canonical;
