@@ -230,11 +230,30 @@ namespace std {
 class ios_base;
 class locale;
 
-/* One list of the regions whose UTF-8 locale names are accepted.  The numeric
- * profile for each region is selected in __num_punct_detail::profile_for_name(). */
+/* The single locale catalog: one row per region whose UTF-8 locale names are
+ * accepted.  Every consumer (name acceptance, numeric profile selection, the
+ * named numpunct/moneypunct facets, the codecvt name check and the localized
+ * date token) derives its answer from this table, so a region is either
+ * fully supported or rejected everywhere.  `profile` indexes the numeric
+ * profile constants in __num_punct_detail; `date_pattern` is nullptr when the
+ * region has no localized %x pattern (en_US keeps the classic %x). */
 namespace __locale_catalog {
-static constexpr const char* regional_utf8_regions[] = {
-    "en_US", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_BR", "ja_JP"};
+struct region_entry {
+    const char* region;
+    const char* utf8_name;
+    int profile;
+    const char* date_pattern;
+};
+static constexpr region_entry regions[] = {
+    {"en_US", "en_US.UTF-8", 5, nullptr},
+    {"de_DE", "de_DE.UTF-8", 1, "%d.%m.%Y"},
+    {"fr_FR", "fr_FR.UTF-8", 2, "%d/%m/%Y"},
+    {"es_ES", "es_ES.UTF-8", 3, "%d/%m/%Y"},
+    {"it_IT", "it_IT.UTF-8", 3, "%d/%m/%Y"},
+    {"pt_BR", "pt_BR.UTF-8", 4, "%d/%m/%Y"},
+    {"ja_JP", "ja_JP.UTF-8", 6, "%Y/%m/%d"},
+};
+static constexpr unsigned region_count = sizeof(regions) / sizeof(regions[0]);
 } /* namespace __locale_catalog */
 
 template<typename Facet>
@@ -564,7 +583,8 @@ private:
     static bool _regional_utf8_name(const char* name) noexcept {
         static constexpr const char* suffixes[] = {
             ".UTF-8", ".UTF8", ".utf8"};
-        for (const char* region : __locale_catalog::regional_utf8_regions) {
+        for (const __locale_catalog::region_entry& row : __locale_catalog::regions) {
+            const char* region = row.region;
             for (const char* suffix : suffixes) {
                 char candidate[32] = {};
                 size_t index = 0u;
@@ -1297,13 +1317,16 @@ inline int profile_for_name(const char* name) noexcept {
                   name[2] == 'S' && name[3] == 'I' && name[4] == 'X' &&
                   (name[5] == '\0' || name[5] == '.'))))
         return profile_classic;
-    if (name_prefix(name, "en_US")) return profile_en_us;
-    if (name_prefix(name, "ja_JP")) return profile_ja_jp;
-    if (name_prefix(name, "de_DE")) return profile_de;
-    if (name_prefix(name, "fr_FR")) return profile_fr;
-    if (name_prefix(name, "es_ES") || name_prefix(name, "it_IT"))
-        return profile_dot_decimal;
-    if (name_prefix(name, "pt_BR")) return profile_pt_br;
+    for (const __locale_catalog::region_entry& row : __locale_catalog::regions)
+        if (name_prefix(name, row.region)) return row.profile;
+    return -1;
+}
+
+/* Index of the catalog row whose region prefixes `name`, or -1. */
+inline int catalog_row_for_name(const char* name) noexcept {
+    for (unsigned index = 0u; index < __locale_catalog::region_count; ++index)
+        if (name_prefix(name, __locale_catalog::regions[index].region))
+            return static_cast<int>(index);
     return -1;
 }
 
@@ -1406,37 +1429,30 @@ struct __named_facet_provider<numpunct<CharT>> {
         if (!__classic_locale_character<CharT>::value ||
             !name || name[0] == '\0' || name[0] == '*')
             return nullptr;
-        if (__num_punct_detail::name_prefix(name, "en_US")) {
-            static __named_numpunct_holder<CharT> facet("en_US.UTF-8");
-            return &facet;
+        /* One lazily constructed snapshot per catalog row; the row index
+         * comes from the catalog, so a new region is one table entry plus
+         * one case here (static_assert keeps the two in step). */
+        switch (__num_punct_detail::catalog_row_for_name(name)) {
+        case 0: { static __named_numpunct_holder<CharT> facet(
+                      __locale_catalog::regions[0].utf8_name); return &facet; }
+        case 1: { static __named_numpunct_holder<CharT> facet(
+                      __locale_catalog::regions[1].utf8_name); return &facet; }
+        case 2: { static __named_numpunct_holder<CharT> facet(
+                      __locale_catalog::regions[2].utf8_name); return &facet; }
+        case 3: { static __named_numpunct_holder<CharT> facet(
+                      __locale_catalog::regions[3].utf8_name); return &facet; }
+        case 4: { static __named_numpunct_holder<CharT> facet(
+                      __locale_catalog::regions[4].utf8_name); return &facet; }
+        case 5: { static __named_numpunct_holder<CharT> facet(
+                      __locale_catalog::regions[5].utf8_name); return &facet; }
+        case 6: { static __named_numpunct_holder<CharT> facet(
+                      __locale_catalog::regions[6].utf8_name); return &facet; }
+        default: return nullptr;
         }
-        if (__num_punct_detail::name_prefix(name, "ja_JP")) {
-            static __named_numpunct_holder<CharT> facet("ja_JP.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "de_DE")) {
-            static __named_numpunct_holder<CharT> facet("de_DE.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "fr_FR")) {
-            static __named_numpunct_holder<CharT> facet("fr_FR.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "es_ES")) {
-            static __named_numpunct_holder<CharT> facet("es_ES.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "it_IT")) {
-            static __named_numpunct_holder<CharT> facet("it_IT.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "pt_BR")) {
-            static __named_numpunct_holder<CharT> facet("pt_BR.UTF-8");
-            return &facet;
-        }
-        return nullptr;
     }
 };
+static_assert(__locale_catalog::region_count == 7u,
+              "numpunct snapshot switch must cover every catalog row");
 
 /* ═══════════════════════════════════════════════════════════════
  * num_get - bounded numeric input facet
@@ -3243,42 +3259,24 @@ struct __named_facet_provider<moneypunct<CharT, Intl>> {
         if (!__classic_locale_character<CharT>::value ||
             !name || name[0] == '\0' || name[0] == '*')
             return nullptr;
-        if (__num_punct_detail::name_prefix(name, "en_US")) {
-            static __named_moneypunct_holder<CharT, Intl> facet(
-                "en_US.UTF-8");
-            return &facet;
+        /* Same catalog-row dispatch as the numpunct provider above. */
+        switch (__num_punct_detail::catalog_row_for_name(name)) {
+        case 0: { static __named_moneypunct_holder<CharT, Intl> facet(
+                      __locale_catalog::regions[0].utf8_name); return &facet; }
+        case 1: { static __named_moneypunct_holder<CharT, Intl> facet(
+                      __locale_catalog::regions[1].utf8_name); return &facet; }
+        case 2: { static __named_moneypunct_holder<CharT, Intl> facet(
+                      __locale_catalog::regions[2].utf8_name); return &facet; }
+        case 3: { static __named_moneypunct_holder<CharT, Intl> facet(
+                      __locale_catalog::regions[3].utf8_name); return &facet; }
+        case 4: { static __named_moneypunct_holder<CharT, Intl> facet(
+                      __locale_catalog::regions[4].utf8_name); return &facet; }
+        case 5: { static __named_moneypunct_holder<CharT, Intl> facet(
+                      __locale_catalog::regions[5].utf8_name); return &facet; }
+        case 6: { static __named_moneypunct_holder<CharT, Intl> facet(
+                      __locale_catalog::regions[6].utf8_name); return &facet; }
+        default: return nullptr;
         }
-        if (__num_punct_detail::name_prefix(name, "ja_JP")) {
-            static __named_moneypunct_holder<CharT, Intl> facet(
-                "ja_JP.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "de_DE")) {
-            static __named_moneypunct_holder<CharT, Intl> facet(
-                "de_DE.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "fr_FR")) {
-            static __named_moneypunct_holder<CharT, Intl> facet(
-                "fr_FR.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "es_ES")) {
-            static __named_moneypunct_holder<CharT, Intl> facet(
-                "es_ES.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "it_IT")) {
-            static __named_moneypunct_holder<CharT, Intl> facet(
-                "it_IT.UTF-8");
-            return &facet;
-        }
-        if (__num_punct_detail::name_prefix(name, "pt_BR")) {
-            static __named_moneypunct_holder<CharT, Intl> facet(
-                "pt_BR.UTF-8");
-            return &facet;
-        }
-        return nullptr;
     }
 };
 
@@ -3405,9 +3403,8 @@ inline bool codecvt_byname_supported(const char* name) noexcept {
         equal(name, "C.UTF8") || equal(name, "POSIX.UTF8") ||
         equal(name, "C.utf8") || equal(name, "POSIX.utf8"))
         return true;
-    static constexpr const char* regions[] = {
-        "en_US", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_BR", "ja_JP"};
-    for (const char* region : regions) {
+    for (const __locale_catalog::region_entry& row : __locale_catalog::regions) {
+        const char* region = row.region;
         char candidate[32] = {};
         size_t length = 0u;
         while (region[length] != '\0' && length + 1u < sizeof(candidate)) {
@@ -5190,19 +5187,16 @@ inline bool localized_date_token(const locale& selected,
         scratch == nullptr || capacity < 2u) return false;
     const char* name = selected._name_c_str();
     if (name == nullptr || name[0] == '\0' || name[0] == '*') return false;
+    /* The localized %x pattern comes from the catalog row; regions without
+     * one (en_US) keep the classic %x conversion. */
     const char* profile = nullptr;
-    if (locale_name_has_prefix<CharT>(name, "de_DE")) {
-        profile = "%d.%m.%Y";
-    } else if (locale_name_has_prefix<CharT>(name, "fr_FR") ||
-               locale_name_has_prefix<CharT>(name, "es_ES") ||
-               locale_name_has_prefix<CharT>(name, "it_IT") ||
-               locale_name_has_prefix<CharT>(name, "pt_BR")) {
-        profile = "%d/%m/%Y";
-    } else if (locale_name_has_prefix<CharT>(name, "ja_JP")) {
-        profile = "%Y/%m/%d";
-    } else {
-        return false;
+    for (const __locale_catalog::region_entry& row : __locale_catalog::regions) {
+        if (locale_name_has_prefix<CharT>(name, row.region)) {
+            profile = row.date_pattern;
+            break;
+        }
     }
+    if (profile == nullptr) return false;
     unsigned length = 0u;
     while (profile[length] != '\0') {
         if (length + 1u >= capacity) return false;
