@@ -221,7 +221,8 @@ constexpr auto uses_allocator_construction_args(
 template<typename T, typename Alloc, typename PairLike,
          typename enable_if<
              detail::is_allocator_construction_pair<remove_cv_t<T>>::value &&
-                 detail::is_allocator_construction_pair_like<PairLike&&>::value,
+                 detail::is_allocator_construction_pair_like<
+                     remove_cvref_t<PairLike>>::value,
              int>::type>
 constexpr auto uses_allocator_construction_args(
     const Alloc& alloc, PairLike&& value) noexcept {
