@@ -86,9 +86,19 @@ public:
 };
 
 template<typename CharT, typename Traits>
+const void* syncbuf_control_tag() noexcept {
+    static const char tag = 0;
+    return &tag;
+}
+
+/* Returns the control object of a synchronized-output buffer, without RTTI. */
+template<typename CharT, typename Traits>
 syncbuf_control<CharT, Traits>* get_syncbuf_control(
     basic_ostream<CharT, Traits>& stream) {
-    return dynamic_cast<syncbuf_control<CharT, Traits>*>(stream.rdbuf());
+    basic_streambuf<CharT, Traits>* buffer = stream.rdbuf();
+    if (buffer == nullptr) return nullptr;
+    return static_cast<syncbuf_control<CharT, Traits>*>(
+        buffer->__syncstream_control(syncbuf_control_tag<CharT, Traits>()));
 }
 
 } // namespace __syncstream_detail
@@ -136,6 +146,14 @@ protected:
     }
 
 public:
+    void* __syncstream_control(const void* tag) noexcept override {
+        if (tag != __syncstream_detail::syncbuf_control_tag<CharT, Traits>())
+            return nullptr;
+        return static_cast<void*>(
+            static_cast<__syncstream_detail::syncbuf_control<CharT, Traits>*>(
+                this));
+    }
+
     basic_syncbuf()
         : basic_syncbuf(static_cast<streambuf_type*>(nullptr)) {}
 

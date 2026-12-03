@@ -280,6 +280,14 @@ protected:
     virtual basic_streambuf* setbuf(char_type*, streamsize) { return this; }
 
     virtual void imbue(const locale&) {}
+
+public:
+    /* RTTI-free identification of synchronized-output buffers.  `tag` is the
+     * per-instantiation address from the syncstream layer; only a buffer
+     * registered for that instantiation returns its control object. */
+    virtual void* __syncstream_control(const void*) noexcept { return nullptr; }
+
+protected:
 };
 
 template<typename CharT, typename Traits>
